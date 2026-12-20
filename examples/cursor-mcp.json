@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "travelkit-readonly": {
+      "url": "https://mcp.travelkit.dev/mcp"
+    },
+    "travelkit-sandbox": {
+      "url": "https://mcp.travelkit.dev/sandbox"
+    }
+  }
+}
