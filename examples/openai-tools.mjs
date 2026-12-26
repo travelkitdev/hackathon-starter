@@ -1,9 +1,17 @@
 /**
  * Drop-in tool definitions for OpenAI, Anthropic, or Vercel AI SDK agents.
  * Wire these directly into your LLM tool-calling loop — zero provider API keys needed.
+ *
+ * Security model:
+ * - Search tools propagate the host's per-run UUID `sessionId` and register verified supplier
+ *   quotes directly into the host's `QuoteRegistry` (when provided in `hostContext`).
+ * - `confirm_booking` accepts ONLY `quoteId` (plus optional display `summary`) from the LLM.
+ *   It NEVER accepts `priceChanged`, `quotedAmount`, `currency`, or `provider` from model args;
+ *   all quote totals, price-drift detection, and single-use human approvals live strictly inside
+ *   `hostContext.quoteRegistry` and `hostContext.approvalNonce` / `hostContext.approval`.
  */
-import { callMcpTool, searchMockFlights, searchMockHotels } from "../src/client.mjs";
-import { assertBookingConfirmation } from "../src/safety-gate.mjs";
+import { callMcpTool, createSessionId, searchMockFlights, searchMockHotels } from "../src/client.mjs";
+import { QuoteRegistry, assertBookingConfirmation, registerSupplierQuote } from "../src/safety-gate.mjs";
 
 export const TRAVEL_AGENT_TOOLS = [
   {
@@ -16,8 +24,14 @@ export const TRAVEL_AGENT_TOOLS = [
         to: { type: "string", description: "Destination 3-letter IATA code (e.g. IST)" },
       },
       required: ["from", "to"],
+      additionalProperties: false,
     },
-    execute: (args) => callMcpTool({ toolName: "airport_distance", args }),
+    execute: (args, hostContext = {}) =>
+      callMcpTool({
+        toolName: "airport_distance",
+        args,
+        fetchImpl: hostContext.fetchImpl,
+      }),
   },
   {
     name: "search_flights_mock",
@@ -30,8 +44,32 @@ export const TRAVEL_AGENT_TOOLS = [
         departureDate: { type: "string", description: "YYYY-MM-DD" },
       },
       required: ["origin", "destination", "departureDate"],
+      additionalProperties: false,
     },
-    execute: (args) => searchMockFlights(args),
+    execute: async (args, hostContext = {}) => {
+      const sessionId = hostContext.sessionId || createSessionId();
+      const response = await searchMockFlights({
+        origin: args.origin,
+        destination: args.destination,
+        departureDate: args.departureDate,
+        sessionId,
+        fetchImpl: hostContext.fetchImpl,
+      });
+      if (hostContext.quoteRegistry instanceof QuoteRegistry) {
+        for (const offer of response?.data?.offers ?? []) {
+          if (offer?.id && offer?.total_amount && offer?.total_currency) {
+            registerSupplierQuote(hostContext.quoteRegistry, {
+              quoteId: offer.id,
+              provider: "duffel",
+              amount: offer.total_amount,
+              currency: offer.total_currency,
+              expiresAt: offer.expires_at,
+            });
+          }
+        }
+      }
+      return response;
+    },
   },
   {
     name: "search_hotels_mock",
@@ -44,37 +82,68 @@ export const TRAVEL_AGENT_TOOLS = [
         checkout: { type: "string", description: "YYYY-MM-DD" },
       },
       required: ["checkin", "checkout"],
+      additionalProperties: false,
     },
-    execute: (args) => searchMockHotels(args),
+    execute: async (args, hostContext = {}) => {
+      const sessionId = hostContext.sessionId || createSessionId();
+      const response = await searchMockHotels({
+        propertyId: args.propertyId,
+        checkin: args.checkin,
+        checkout: args.checkout,
+        sessionId,
+        fetchImpl: hostContext.fetchImpl,
+      });
+      if (hostContext.quoteRegistry instanceof QuoteRegistry && Array.isArray(response)) {
+        for (const prop of response) {
+          const rate = prop?.rooms?.[0]?.rates?.[0];
+          const reqCur =
+            rate?.occupancy_pricing?.["2"]?.totals?.inclusive?.request_currency ??
+            rate?.occupancy_pricing?.["1"]?.totals?.inclusive?.request_currency;
+          if (prop?.property_id && reqCur?.value && reqCur?.currency) {
+            registerSupplierQuote(hostContext.quoteRegistry, {
+              quoteId: `expedia:${prop.property_id}`,
+              provider: "expedia-rapid",
+              amount: reqCur.value,
+              currency: reqCur.currency,
+            });
+          }
+        }
+      }
+      return response;
+    },
   },
   {
-    name: "book_trip_guarded",
+    name: "confirm_booking",
     description:
-      "Guarded synthetic booking action. Human confirmation is enforced strictly by host application context — the LLM cannot self-approve.",
+      "Confirm a previously quoted synthetic booking by `quoteId`. Pricing, price-drift detection, and single-use human confirmation are verified strictly by the host's QuoteRegistry — the model cannot override amounts or bypass price-change reconfirmation.",
     parameters: {
       type: "object",
       properties: {
-        provider: { type: "string" },
-        quotedAmount: { type: "number" },
-        currency: { type: "string" },
-        priceChanged: { type: "boolean" },
+        quoteId: {
+          type: "string",
+          description: "Exact quoteId registered by the host from a prior supplier search/re-quote.",
+        },
+        summary: {
+          type: "string",
+          description: "Optional human-readable display summary for logging only (ignored by safety verification).",
+        },
       },
-      required: ["provider", "quotedAmount", "currency"],
+      required: ["quoteId"],
       additionalProperties: false,
     },
     /**
-     * `hostContext` MUST come from the host application UI/CLI after an explicit user prompt —
-     * NEVER from model-generated `args`. Any `confirmedByHuman` supplied inside `args` is ignored.
+     * `hostContext` MUST come from the host application UI/CLI after displaying the host-stored
+     * quote and obtaining explicit user confirmation — NEVER from model-generated `args`.
+     * Any extra model-supplied properties (e.g., `priceChanged: false`, `quotedAmount`, `provider`,
+     * `confirmedByHuman`) are completely ignored.
      */
     execute: async (args, hostContext = {}) =>
       assertBookingConfirmation({
-        action: "book_trip",
-        provider: args.provider,
-        quotedAmount: args.quotedAmount,
-        currency: args.currency,
-        priceChanged: Boolean(args.priceChanged),
-        confirmedByHuman: hostContext.confirmedByHuman === true,
-        reconfirmedAfterPriceChange: hostContext.reconfirmedAfterPriceChange === true,
+        action: "confirm_booking",
+        quoteId: args.quoteId,
+        quoteRegistry: hostContext.quoteRegistry,
+        approvalNonce: hostContext.approvalNonce,
+        approval: hostContext.approval,
       }),
   },
 ];

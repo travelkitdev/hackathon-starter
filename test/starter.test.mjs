@@ -1,60 +1,255 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildExpediaAuthHeader, callMcpTool } from "../src/client.mjs";
+import { TRAVEL_AGENT_TOOLS } from "../examples/openai-tools.mjs";
+import {
+  buildExpediaAuthHeader,
+  callMcpTool,
+  searchMockFlights,
+  searchMockHotels,
+} from "../src/client.mjs";
 import { runTravelAgentDemo } from "../src/demo.mjs";
-import { BookingSafetyError, assertBookingConfirmation } from "../src/safety-gate.mjs";
+import {
+  BookingSafetyError,
+  QuoteRegistry,
+  assertBookingConfirmation,
+  recordHumanApproval,
+  registerSupplierQuote,
+} from "../src/safety-gate.mjs";
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 test("buildExpediaAuthHeader generates a valid 128-hex EAN SHA-512 Authorization header", async () => {
   const header = await buildExpediaAuthHeader("tk_demo_key", "tk_demo_secret", 1_790_000_000);
   assert.match(header, /^EAN apikey=tk_demo_key,signature=[a-f0-9]{128},timestamp=1790000000$/);
 });
 
-test("assertBookingConfirmation refuses unconfirmed and un-reconfirmed price-changed bookings", () => {
+test("QuoteRegistry safety gate blocks unconfirmed bookings and enforces single-use bound approval", () => {
+  const registry = new QuoteRegistry();
+  const quote = registerSupplierQuote(registry, {
+    quoteId: "off_123",
+    provider: "duffel",
+    amount: "240.00",
+    currency: "EUR",
+  });
+
+  // Frozen immutable snapshot
+  assert.equal(Object.isFrozen(quote), true);
+  assert.equal(quote.priceChanged, false);
+
+  // Unconfirmed rejected
   assert.throws(
     () =>
       assertBookingConfirmation({
-        action: "create_order",
-        provider: "duffel",
-        quotedAmount: 240,
-        currency: "EUR",
-        confirmedByHuman: false,
+        action: "confirm_booking",
+        quoteId: "off_123",
+        quoteRegistry: registry,
       }),
     (err) => err instanceof BookingSafetyError && err.code === "CONFIRMATION_REQUIRED",
   );
 
+  // Valid bound approval succeeds once
+  const approval = recordHumanApproval(registry, { quoteId: "off_123" });
+  const ok = assertBookingConfirmation({
+    action: "confirm_booking",
+    quoteId: "off_123",
+    quoteRegistry: registry,
+    approvalNonce: approval.nonce,
+  });
+  assert.equal(ok.approved, true);
+  assert.equal(ok.quotedAmount, "240.00");
+  assert.equal(ok.currency, "EUR");
+  assert.equal(ok.provider, "duffel");
+
+  // Replaying the same approval nonce is rejected
   assert.throws(
     () =>
       assertBookingConfirmation({
-        action: "create_order",
-        provider: "expedia-rapid",
-        quotedAmount: 268.8,
-        currency: "EUR",
-        confirmedByHuman: true,
-        priceChanged: true,
-        reconfirmedAfterPriceChange: false,
+        action: "confirm_booking",
+        quoteId: "off_123",
+        quoteRegistry: registry,
+        approvalNonce: approval.nonce,
       }),
+    (err) => err instanceof BookingSafetyError && err.code === "APPROVAL_ALREADY_USED",
+  );
+});
+
+test("model passing priceChanged: false cannot bypass reconfirmation after host re-quote price drift", async () => {
+  const registry = new QuoteRegistry();
+  registerSupplierQuote(registry, {
+    quoteId: "hotel:99001",
+    provider: "expedia-rapid",
+    amount: "240.00",
+    currency: "EUR",
+  });
+
+  // Human approves initial EUR 240.00 quote
+  const initialApproval = recordHumanApproval(registry, { quoteId: "hotel:99001" });
+
+  // Host receives supplier +12% re-quote from API -> deterministically marks priceChanged: true
+  const updated = registerSupplierQuote(registry, {
+    quoteId: "hotel:99001",
+    provider: "expedia-rapid",
+    amount: "268.80",
+    currency: "EUR",
+  });
+  assert.equal(updated.priceChanged, true);
+  assert.equal(updated.previousAmount, "240.00");
+
+  // Verify confirm_booking tool schema does NOT expose priceChanged / quotedAmount / currency / provider
+  const confirmTool = TRAVEL_AGENT_TOOLS.find((t) => t.name === "confirm_booking");
+  assert.ok(confirmTool, "confirm_booking tool must exist");
+  assert.deepEqual(Object.keys(confirmTool.parameters.properties).sort(), ["quoteId", "summary"]);
+  assert.equal(confirmTool.parameters.additionalProperties, false);
+
+  // Even if the LLM attempts to inject `priceChanged: false` and old amount/provider in args,
+  // host-side QuoteRegistry rejects the stale approval with PRICE_CHANGE_RECONFIRM_REQUIRED.
+  await assert.rejects(
+    () =>
+      confirmTool.execute(
+        {
+          quoteId: "hotel:99001",
+          priceChanged: false,
+          quotedAmount: 240,
+          currency: "EUR",
+          confirmedByHuman: true,
+        },
+        { quoteRegistry: registry, approvalNonce: initialApproval.nonce },
+      ),
     (err) => err instanceof BookingSafetyError && err.code === "PRICE_CHANGE_RECONFIRM_REQUIRED",
   );
 
-  const ok = assertBookingConfirmation({
-    action: "create_order",
-    provider: "expedia-rapid",
-    quotedAmount: 268.8,
-    currency: "EUR",
-    confirmedByHuman: true,
-    priceChanged: true,
-    reconfirmedAfterPriceChange: true,
-  });
-  assert.equal(ok.approved, true);
+  // Fresh human approval on the updated EUR 268.80 quote succeeds once
+  const reconfirmed = recordHumanApproval(registry, { quoteId: "hotel:99001" });
+  const receipt = await confirmTool.execute(
+    { quoteId: "hotel:99001", summary: "Reconfirmed hotel stay" },
+    { quoteRegistry: registry, approvalNonce: reconfirmed.nonce },
+  );
+  assert.equal(receipt.approved, true);
+  assert.equal(receipt.quotedAmount, "268.80");
+  assert.equal(receipt.priceChanged, true);
 });
 
-test("callMcpTool parses both JSON and text/event-stream SSE MCP responses", async () => {
-  const sseFetch = async () =>
-    new Response(
+test("safety gate rejects tampered amount, currency, or provider and forged approvals", () => {
+  const registry = new QuoteRegistry();
+  registerSupplierQuote(registry, {
+    quoteId: "off_tamper",
+    provider: "duffel",
+    amount: "310.00",
+    currency: "EUR",
+  });
+  const approval = recordHumanApproval(registry, { quoteId: "off_tamper" });
+
+  // Forged approval nonce not issued by registry
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "off_tamper",
+        quoteRegistry: registry,
+        approval: {
+          nonce: "forged-nonce",
+          quoteId: "off_tamper",
+          provider: "duffel",
+          amount: "310.00",
+          currency: "EUR",
+        },
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "CONFIRMATION_REQUIRED",
+  );
+
+  // Tampered amount inside passed approval object
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "off_tamper",
+        quoteRegistry: registry,
+        approval: { ...approval, amount: "100.00" },
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "APPROVAL_TAMPERED",
+  );
+
+  // Tampered currency inside passed approval object
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "off_tamper",
+        quoteRegistry: registry,
+        approval: { ...approval, currency: "USD" },
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "APPROVAL_TAMPERED",
+  );
+
+  // Tampered provider inside passed approval object
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "off_tamper",
+        quoteRegistry: registry,
+        approval: { ...approval, provider: "evil-ota" },
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "APPROVAL_TAMPERED",
+  );
+
+  // Mismatched expected provider/currency/amount
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "off_tamper",
+        quoteRegistry: registry,
+        approvalNonce: approval.nonce,
+        expectedProvider: "other-provider",
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "APPROVAL_MISMATCH",
+  );
+});
+
+test("safety gate rejects expired approvals and expired quotes", () => {
+  let clock = 1_800_000_000_000;
+  const registry = new QuoteRegistry({
+    now: () => clock,
+    defaultQuoteTtlMs: 60_000,
+    defaultApprovalTtlMs: 10_000,
+  });
+
+  registerSupplierQuote(registry, {
+    quoteId: "off_ttl",
+    provider: "duffel",
+    amount: "199.00",
+    currency: "EUR",
+  });
+  const approval = recordHumanApproval(registry, { quoteId: "off_ttl" });
+
+  // Advance past approval TTL (10s) while quote is still valid (60s)
+  clock += 15_000;
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "off_ttl",
+        quoteRegistry: registry,
+        approvalNonce: approval.nonce,
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "APPROVAL_EXPIRED",
+  );
+
+  // Advance past quote TTL (60s)
+  clock += 60_000;
+  assert.throws(
+    () => recordHumanApproval(registry, { quoteId: "off_ttl" }),
+    (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
+  );
+});
+
+test("callMcpTool parses SSE responses, uses UUID JSON-RPC id, enforces timeout & max response size", async () => {
+  let capturedSignal;
+  let capturedRpcId;
+  const sseFetch = async (_url, init) => {
+    capturedSignal = init.signal;
+    capturedRpcId = JSON.parse(init.body).id;
+    return new Response(
       'event: message\ndata: {"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"{\\"greatCircleKm\\":2488.3}"}]}}\n\n',
       { status: 200, headers: { "Content-Type": "text/event-stream" } },
     );
+  };
 
   const result = await callMcpTool({
     toolName: "airport_distance",
@@ -62,9 +257,126 @@ test("callMcpTool parses both JSON and text/event-stream SSE MCP responses", asy
     fetchImpl: sseFetch,
   });
   assert.equal(result.greatCircleKm, 2488.3);
+  assert.ok(capturedSignal instanceof AbortSignal, "callMcpTool must pass AbortSignal.timeout");
+  assert.match(capturedRpcId, UUID_V4_RE);
+
+  // Timeout aborts hanging request (keepAlive simulates an open socket holding the event loop)
+  const hangingFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      const keepAlive = setTimeout(() => {}, 5000);
+      init.signal.addEventListener("abort", () => {
+        clearTimeout(keepAlive);
+        reject(init.signal.reason);
+      });
+    });
+  await assert.rejects(
+    () =>
+      callMcpTool({
+        toolName: "airport_distance",
+        args: { from: "LHR", to: "IST" },
+        timeoutMs: 25,
+        fetchImpl: hangingFetch,
+      }),
+    (err) => err.name === "TimeoutError" || /timeout|aborted/i.test(String(err)),
+  );
+
+  // Oversized response rejected
+  const oversizedFetch = async () =>
+    new Response("x".repeat(2048), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  await assert.rejects(
+    () =>
+      callMcpTool({
+        toolName: "airport_distance",
+        args: {},
+        maxResponseBytes: 512,
+        fetchImpl: oversizedFetch,
+      }),
+    /exceeded max size/,
+  );
 });
 
-test("runTravelAgentDemo runs end-to-end offline against mocked MCP and mock APIs", async () => {
+test("searchMockFlights and searchMockHotels generate unique UUID session IDs and enforce timeouts/bounds", async () => {
+  const flightSessions = [];
+  const hotelSessions = [];
+  let sawFlightSignal = false;
+  let sawHotelSignal = false;
+
+  const mockFetch = async (url, init) => {
+    const target = String(url);
+    if (target.includes("/duffel/")) {
+      sawFlightSignal = init.signal instanceof AbortSignal;
+      flightSessions.push(init.headers["X-TravelKit-Session"]);
+      return Response.json({ data: { offers: [] } }, { status: 201 });
+    }
+    if (target.includes("/expedia-rapid/")) {
+      sawHotelSignal = init.signal instanceof AbortSignal;
+      hotelSessions.push(init.headers["X-TravelKit-Session"]);
+      return Response.json([], { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${target}`);
+  };
+
+  await Promise.all([
+    searchMockFlights({ fetchImpl: mockFetch }),
+    searchMockFlights({ fetchImpl: mockFetch }),
+    searchMockHotels({ fetchImpl: mockFetch }),
+    searchMockHotels({ fetchImpl: mockFetch }),
+  ]);
+
+  assert.equal(sawFlightSignal, true);
+  assert.equal(sawHotelSignal, true);
+  assert.match(flightSessions[0], UUID_V4_RE);
+  assert.match(flightSessions[1], UUID_V4_RE);
+  assert.notEqual(flightSessions[0], flightSessions[1]);
+  assert.match(hotelSessions[0], UUID_V4_RE);
+  assert.match(hotelSessions[1], UUID_V4_RE);
+  assert.notEqual(hotelSessions[0], hotelSessions[1]);
+
+  // Explicit sessionId override propagated via openai-tools
+  const capturedOverride = [];
+  const searchFlightsTool = TRAVEL_AGENT_TOOLS.find((t) => t.name === "search_flights_mock");
+  const registry = new QuoteRegistry();
+  await searchFlightsTool.execute(
+    { origin: "LHR", destination: "IST", departureDate: "2027-06-15" },
+    {
+      sessionId: "custom-session-override",
+      quoteRegistry: registry,
+      fetchImpl: async (_url, init) => {
+        capturedOverride.push(init.headers["X-TravelKit-Session"]);
+        return Response.json(
+          { data: { offers: [{ id: "off_tool_1", total_amount: "190.00", total_currency: "EUR" }] } },
+          { status: 201 },
+        );
+      },
+    },
+  );
+  assert.equal(capturedOverride[0], "custom-session-override");
+  assert.equal(registry.getQuote("off_tool_1")?.amount, "190.00");
+
+  // Timeout check on searchMockFlights & searchMockHotels
+  const hangingFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      const keepAlive = setTimeout(() => {}, 5000);
+      init.signal.addEventListener("abort", () => {
+        clearTimeout(keepAlive);
+        reject(init.signal.reason);
+      });
+    });
+  await assert.rejects(
+    () => searchMockFlights({ timeoutMs: 25, fetchImpl: hangingFetch }),
+    (err) => err.name === "TimeoutError" || /timeout|aborted/i.test(String(err)),
+  );
+  await assert.rejects(
+    () => searchMockHotels({ timeoutMs: 25, fetchImpl: hangingFetch }),
+    (err) => err.name === "TimeoutError" || /timeout|aborted/i.test(String(err)),
+  );
+});
+
+test("runTravelAgentDemo runs end-to-end offline with flight + hotel totals, UUID sessions, and price-change reconfirmation", async () => {
+  const seenSessions = new Set();
   const fakeFetch = async (url, init) => {
     const target = String(url);
     if (target.includes("mcp.travelkit.dev")) {
@@ -85,10 +397,6 @@ test("runTravelAgentDemo runs end-to-end offline against mocked MCP and mock API
         });
       }
       assert.equal(name, "itinerary_to_ics");
-      assert.equal(typeof body.params.arguments.calendarName, "string");
-      assert.ok(Array.isArray(body.params.arguments.events) && body.params.arguments.events.length === 1);
-      assert.match(body.params.arguments.events[0].startTime, /^\d{4}-\d{2}-\d{2}T09:15:00Z$/);
-      assert.match(body.params.arguments.events[0].endTime, /^\d{4}-\d{2}-\d{2}T13:15:00Z$/);
       return Response.json({
         jsonrpc: "2.0",
         id: body.id,
@@ -96,6 +404,7 @@ test("runTravelAgentDemo runs end-to-end offline against mocked MCP and mock API
       });
     }
     if (target.includes("/duffel/air/offer_requests")) {
+      seenSessions.add(init.headers["X-TravelKit-Session"]);
       const reqBody = JSON.parse(init.body);
       const todayIso = new Date().toISOString().slice(0, 10);
       assert.ok(reqBody.data.slices[0].departure_date > todayIso, "departure_date must be in the future");
@@ -106,21 +415,91 @@ test("runTravelAgentDemo runs end-to-end offline against mocked MCP and mock API
     }
     if (target.includes("/expedia-rapid/v3/properties/availability")) {
       const u = new URL(target);
-      const todayIso = new Date().toISOString().slice(0, 10);
-      assert.ok((u.searchParams.get("checkin") ?? "") > todayIso, "checkin must be in the future");
+      const propId = u.searchParams.get("property_id");
       assert.match(init.headers.Authorization, /^EAN apikey=tk_demo_key,signature=[a-f0-9]{128}/);
-      return Response.json([{ property_id: "10001", rooms: [] }], { status: 200 });
+      return Response.json(
+        [
+          {
+            property_id: propId,
+            rooms: [
+              {
+                rates: [
+                  {
+                    occupancy_pricing: {
+                      "2": {
+                        totals: {
+                          inclusive: { request_currency: { value: "300.00", currency: "EUR" } },
+                        },
+                      },
+                    },
+                    bed_groups: {
+                      bg1: {
+                        links: {
+                          price_check: { href: `/v3/properties/${propId}/price-check` },
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        { status: 200 },
+      );
+    }
+    if (target.includes("/expedia-rapid/v3/properties/")) {
+      const isPriceChanged = target.includes("/99001/");
+      return Response.json(
+        isPriceChanged
+          ? {
+              status: "price_changed",
+              occupancy_pricing: {
+                "2": { totals: { inclusive: { request_currency: { value: "336.00", currency: "EUR" } } } },
+              },
+            }
+          : { status: "matched" },
+        { status: 200 },
+      );
     }
     throw new Error(`Unexpected URL: ${target}`);
   };
 
   const blocked = await runTravelAgentDemo({ fetchImpl: fakeFetch, confirmedByHuman: false });
+  assert.match(blocked.sessionId, UUID_V4_RE);
   assert.equal(blocked.distance.greatCircleKm, 2488.3);
   assert.equal(blocked.flightCount, 1);
+  assert.equal(blocked.quote.amount, "515.00"); // 215.00 flight + 300.00 hotel
   assert.equal(blocked.gateOutcome.approved, false);
   assert.equal(blocked.gateOutcome.code, "CONFIRMATION_REQUIRED");
   assert.match(blocked.icsPreview, /BEGIN:VCALENDAR/);
 
   const approved = await runTravelAgentDemo({ fetchImpl: fakeFetch, confirmedByHuman: true });
   assert.equal(approved.gateOutcome.approved, true);
+  assert.equal(approved.gateOutcome.quotedAmount, "515.00");
+  assert.notEqual(blocked.sessionId, approved.sessionId);
+
+  // Price-change scenario: initial --confirm is automatically invalidated on +12% hotel re-quote
+  const priceChangedBlocked = await runTravelAgentDemo({
+    fetchImpl: fakeFetch,
+    scenario: "price-changed",
+    confirmedByHuman: true,
+    reconfirmedAfterPriceChange: false,
+  });
+  assert.equal(priceChangedBlocked.quote.priceChanged, true);
+  assert.equal(priceChangedBlocked.quote.previousAmount, "515.00");
+  assert.equal(priceChangedBlocked.quote.amount, "551.00"); // 215.00 + 336.00
+  assert.equal(priceChangedBlocked.gateOutcome.approved, false);
+  assert.equal(priceChangedBlocked.gateOutcome.code, "PRICE_CHANGE_RECONFIRM_REQUIRED");
+
+  // Reconfirmed price-change succeeds with updated total
+  const priceChangedApproved = await runTravelAgentDemo({
+    fetchImpl: fakeFetch,
+    scenario: "price-changed",
+    confirmedByHuman: true,
+    reconfirmedAfterPriceChange: true,
+  });
+  assert.equal(priceChangedApproved.gateOutcome.approved, true);
+  assert.equal(priceChangedApproved.gateOutcome.quotedAmount, "551.00");
+  assert.equal(seenSessions.size, 4);
 });

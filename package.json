@@ -2,7 +2,7 @@
   "name": "travelkit-hackathon-starter",
   "version": "0.1.0",
   "private": true,
-  "description": "5-minute, zero-API-key agentic travel starter template powered by TravelKit.dev MCP (mcp.travelkit.dev) and 9 stateful travel API mock sandboxes (mock.travelkit.dev).",
+  "description": "5-minute, zero-API-key agentic travel starter template powered by TravelKit.dev MCP (mcp.travelkit.dev) and 13 stateful travel API mock sandboxes (mock.travelkit.dev).",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
