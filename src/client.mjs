@@ -10,6 +10,14 @@
 const encoder = new TextEncoder();
 
 /**
+ * Returns a future UTC calendar date (`YYYY-MM-DD`) N days from `baseDate` so demo
+ * requests against mock.travelkit.dev never expire into the past.
+ */
+export function futureDateIso(daysAhead = 30, baseDate = new Date()) {
+  return new Date(baseDate.getTime() + daysAhead * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
  * Computes a lowercase hex SHA-512 digest via Web Crypto.
  */
 export async function sha512Hex(input) {
@@ -102,7 +110,7 @@ export async function searchMockFlights({
   token = process.env.DUFFEL_DEMO_TOKEN || "duffel_test_tk_demo",
   origin = "LHR",
   destination = "IST",
-  departureDate = "2026-12-28",
+  departureDate = futureDateIso(30),
   sessionId = "hackathon-starter",
   scenario,
   fetchImpl = fetch,
@@ -143,8 +151,8 @@ export async function searchMockHotels({
   apiKey = process.env.EXPEDIA_DEMO_KEY || "tk_demo_key",
   sharedSecret = process.env.EXPEDIA_DEMO_SECRET || "tk_demo_secret",
   propertyId = "10001",
-  checkin = "2026-12-28",
-  checkout = "2026-12-30",
+  checkin = futureDateIso(30),
+  checkout = futureDateIso(32),
   sessionId = "hackathon-starter",
   scenario,
   fetchImpl = fetch,

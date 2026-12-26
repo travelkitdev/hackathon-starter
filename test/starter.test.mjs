@@ -84,6 +84,11 @@ test("runTravelAgentDemo runs end-to-end offline against mocked MCP and mock API
           result: { structuredContent: { code: "CDAR", category: "Compact", transmission: "Automatic" } },
         });
       }
+      assert.equal(name, "itinerary_to_ics");
+      assert.equal(typeof body.params.arguments.calendarName, "string");
+      assert.ok(Array.isArray(body.params.arguments.events) && body.params.arguments.events.length === 1);
+      assert.match(body.params.arguments.events[0].startTime, /^\d{4}-\d{2}-\d{2}T09:15:00Z$/);
+      assert.match(body.params.arguments.events[0].endTime, /^\d{4}-\d{2}-\d{2}T13:15:00Z$/);
       return Response.json({
         jsonrpc: "2.0",
         id: body.id,
@@ -91,12 +96,18 @@ test("runTravelAgentDemo runs end-to-end offline against mocked MCP and mock API
       });
     }
     if (target.includes("/duffel/air/offer_requests")) {
+      const reqBody = JSON.parse(init.body);
+      const todayIso = new Date().toISOString().slice(0, 10);
+      assert.ok(reqBody.data.slices[0].departure_date > todayIso, "departure_date must be in the future");
       return Response.json(
         { data: { id: "orq_1", offers: [{ id: "off_1", total_amount: "215.00", total_currency: "EUR" }] } },
         { status: 201 },
       );
     }
     if (target.includes("/expedia-rapid/v3/properties/availability")) {
+      const u = new URL(target);
+      const todayIso = new Date().toISOString().slice(0, 10);
+      assert.ok((u.searchParams.get("checkin") ?? "") > todayIso, "checkin must be in the future");
       assert.match(init.headers.Authorization, /^EAN apikey=tk_demo_key,signature=[a-f0-9]{128}/);
       return Response.json([{ property_id: "10001", rooms: [] }], { status: 200 });
     }

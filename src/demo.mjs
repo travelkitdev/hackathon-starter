@@ -6,7 +6,7 @@
  *   npm run start:price-change    # Triggers +12% price-changed fixture (property_id=99001)
  *   node src/demo.mjs --confirm   # Explicitly approves booking confirmation gate
  */
-import { callMcpTool, searchMockFlights, searchMockHotels } from "./client.mjs";
+import { callMcpTool, futureDateIso, searchMockFlights, searchMockHotels } from "./client.mjs";
 import { BookingSafetyError, assertBookingConfirmation } from "./safety-gate.mjs";
 
 export async function runTravelAgentDemo(opts = {}) {
@@ -15,6 +15,8 @@ export async function runTravelAgentDemo(opts = {}) {
   const confirmedByHuman = Boolean(opts.confirmedByHuman);
   const reconfirmedAfterPriceChange = Boolean(opts.reconfirmedAfterPriceChange);
   const sessionId = opts.sessionId || `starter-${Date.now()}`;
+  const departureDate = opts.departureDate || futureDateIso(30);
+  const checkoutDate = opts.checkoutDate || futureDateIso(32);
 
   // 1. Deterministic MCP utility calls (zero API key, read-only)
   const distance = await callMcpTool({
@@ -33,7 +35,7 @@ export async function runTravelAgentDemo(opts = {}) {
   const flightRes = await searchMockFlights({
     origin: "LHR",
     destination: "IST",
-    departureDate: "2026-12-28",
+    departureDate,
     sessionId,
     fetchImpl,
   });
@@ -44,8 +46,8 @@ export async function runTravelAgentDemo(opts = {}) {
   const propertyId = scenario === "price-changed" ? "99001" : "10001";
   const hotels = await searchMockHotels({
     propertyId,
-    checkin: "2026-12-28",
-    checkout: "2026-12-30",
+    checkin: departureDate,
+    checkout: checkoutDate,
     sessionId,
     fetchImpl,
   });
@@ -76,13 +78,13 @@ export async function runTravelAgentDemo(opts = {}) {
   const ics = await callMcpTool({
     toolName: "itinerary_to_ics",
     args: {
-      title: "London to Istanbul Demo Trip (Synthetic)",
-      segments: [
+      calendarName: "London to Istanbul Demo Trip (Synthetic)",
+      events: [
         {
           type: "flight",
           summary: "LHR -> IST (Demo Flight)",
-          start: "2026-12-28T09:15:00Z",
-          end: "2026-12-28T13:15:00Z",
+          startTime: `${departureDate}T09:15:00Z`,
+          endTime: `${departureDate}T13:15:00Z`,
           location: "LHR -> IST",
         },
       ],
