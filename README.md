@@ -30,8 +30,17 @@ npm start
 
 ```bash
 npm test
-# Runs 13 unit tests verifying EAN SHA-512 signing, SSE MCP parsing, timeouts/UUID sessions, itinerary- & currency-bound HITL safety gate, and the full flow offline.
+# Runs 17 unit & regression tests verifying EAN SHA-512 signing, SSE MCP parsing, timeouts/UUID sessions,
+# .env loading, sold_out/expired/empty-offer fail-closed guards, itinerary- & currency-bound HITL safety gate,
+# and the full flow offline.
+
+npm run start:offline
+# Runs the demo end-to-end with explicit built-in offline synthetic fixtures (or set OFFLINE=1).
 ```
+
+## Configuration (`.env`)
+
+Copy [`.env.example`](./.env.example) to `.env` to override `TRAVELKIT_MCP_URL`, `TRAVELKIT_MOCK_URL`, or synthetic demo tokens. `src/demo.mjs`, `src/client.mjs`, and `examples/openai-tools.mjs` automatically load `.env` without overwriting environment variables already set in your shell.
 
 ## Connect Directly to Claude Code, Cursor, Codex, or OpenAI
 

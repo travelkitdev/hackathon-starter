@@ -342,6 +342,13 @@ export function computeQuoteSnapshotDigest({ quoteId, provider, totals, itinerar
 
 function normalizeTimestampMs(value, fallbackMs, fieldName) {
   if (value === undefined || value === null) return fallbackMs;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (Number.isNaN(ms)) {
+      throw new BookingSafetyError("INVALID_TIMESTAMP", `Invalid ${fieldName}: Date value must be valid.`);
+    }
+    return ms;
+  }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new BookingSafetyError("INVALID_TIMESTAMP", `Invalid ${fieldName}: expected finite epoch ms or ISO string.`);
@@ -349,13 +356,271 @@ function normalizeTimestampMs(value, fallbackMs, fieldName) {
     return value;
   }
   if (typeof value === "string") {
-    const parsed = Date.parse(value);
+    const trimmed = value.trim();
+    const parsed = trimmed ? Date.parse(trimmed) : Number.NaN;
     if (Number.isNaN(parsed)) {
       throw new BookingSafetyError("INVALID_TIMESTAMP", `Invalid ${fieldName}: '${value}' is not a valid ISO timestamp.`);
     }
     return parsed;
   }
   throw new BookingSafetyError("INVALID_TIMESTAMP", `Invalid ${fieldName}: expected epoch ms or ISO string.`);
+}
+
+const BOOKABLE_STATUSES = new Set([
+  "available",
+  "matched",
+  "price_changed",
+  "bookable",
+  "open",
+  "active",
+]);
+
+const EXPIRED_STATUSES = new Set([
+  "expired",
+  "quote_expired",
+  "offer_expired",
+  "token_expired",
+]);
+
+const STATUS_FIELDS = [
+  "status",
+  "availability_status",
+  "availabilityStatus",
+  "room_status",
+  "roomStatus",
+  "rate_status",
+  "rateStatus",
+];
+
+const POSITIVE_AVAILABILITY_FIELDS = [
+  "available",
+  "is_available",
+  "isAvailable",
+  "bookable",
+  "is_bookable",
+  "isBookable",
+];
+
+const NEGATIVE_AVAILABILITY_FIELDS = [
+  "sold_out",
+  "soldOut",
+  "is_sold_out",
+  "isSoldOut",
+  "unavailable",
+  "is_unavailable",
+  "isUnavailable",
+];
+
+const EXPIRED_FLAG_FIELDS = [
+  "expired",
+  "is_expired",
+  "isExpired",
+];
+
+const INVENTORY_COUNT_FIELDS = [
+  "available_rooms",
+  "availableRooms",
+  "rooms_available",
+  "roomsAvailable",
+  "inventory",
+  "available_inventory",
+  "availableInventory",
+  "remaining_rooms",
+  "remainingRooms",
+  "rooms_remaining",
+  "roomsRemaining",
+  "rooms_left",
+  "roomsLeft",
+  "seats_available",
+  "seatsAvailable",
+  "available_seats",
+  "availableSeats",
+  "quantity_available",
+  "quantityAvailable",
+];
+
+const EXPIRY_FIELDS = [
+  "expiresAt",
+  "expires_at",
+  "quoteExpiresAt",
+  "quote_expires_at",
+  "offerExpiresAt",
+  "offer_expires_at",
+  "rateExpiresAt",
+  "rate_expires_at",
+  "validUntil",
+  "valid_until",
+];
+
+function normalizeStatusToken(value) {
+  return value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function isTruthyFlag(value) {
+  if (value === true) return true;
+  if (typeof value === "string") {
+    const norm = normalizeStatusToken(value);
+    return norm === "true" || norm === "1" || norm === "yes";
+  }
+  return false;
+}
+
+function parsePositiveCount(value, fieldName, label) {
+  if (typeof value === "boolean") {
+    if (!value) {
+      throw new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `${label} is unavailable (${fieldName}=false).`,
+      );
+    }
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `${label} has no bookable inventory (${fieldName}=${String(value)}).`,
+      );
+    }
+    return;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const numeric = trimmed !== "" ? Number(trimmed) : Number.NaN;
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      throw new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `${label} has no bookable inventory (${fieldName}='${value}').`,
+      );
+    }
+    return;
+  }
+  throw new BookingSafetyError(
+    "OFFER_UNAVAILABLE",
+    `${label} has invalid inventory field '${fieldName}'.`,
+  );
+}
+
+/**
+ * Extracts and validates the earliest supplier expiry timestamp (epoch ms) from an offer,
+ * room, rate, price-check response, or quote payload. Returns `null` if no expiry field is present.
+ */
+export function extractSupplierExpiryMs(candidate, label = "offer") {
+  if (!candidate || typeof candidate !== "object") return null;
+  let earliestMs = null;
+  for (const field of EXPIRY_FIELDS) {
+    const value = candidate[field];
+    if (value === undefined || value === null) continue;
+    const parsedMs = normalizeTimestampMs(value, null, `${label}.${field}`);
+    if (parsedMs !== null) {
+      earliestMs = earliestMs === null ? parsedMs : Math.min(earliestMs, parsedMs);
+    }
+  }
+  return earliestMs;
+}
+
+/**
+ * Fails closed if a supplier property, room, rate, price-check response, flight offer,
+ * or quote input is unavailable (`sold_out`, `available: false`, zero inventory, non-bookable
+ * status) or already expired (`expires_at <= nowMs`).
+ *
+ * Returns `{ expiresAtMs }` where `expiresAtMs` is the earliest validated supplier expiry
+ * timestamp in epoch ms (or `null` if none was supplied).
+ */
+export function assertOfferBookable(candidate, { label = "offer", nowMs = Date.now() } = {}) {
+  if (!candidate || typeof candidate !== "object") {
+    throw new BookingSafetyError("OFFER_UNAVAILABLE", `${label} is missing or invalid.`);
+  }
+
+  for (const field of EXPIRED_FLAG_FIELDS) {
+    if (candidate[field] !== undefined && candidate[field] !== null && isTruthyFlag(candidate[field])) {
+      throw new BookingSafetyError("QUOTE_EXPIRED", `${label} is marked as expired (${field}).`);
+    }
+  }
+
+  for (const field of STATUS_FIELDS) {
+    const raw = candidate[field];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `${label} has invalid ${field} '${String(raw)}'.`,
+      );
+    }
+    const normalized = normalizeStatusToken(raw);
+    if (EXPIRED_STATUSES.has(normalized)) {
+      throw new BookingSafetyError(
+        "QUOTE_EXPIRED",
+        `${label} is expired (${field}='${raw}').`,
+      );
+    }
+    if (!BOOKABLE_STATUSES.has(normalized)) {
+      throw new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `${label} is not bookable (${field}='${raw}').`,
+      );
+    }
+  }
+
+  for (const field of NEGATIVE_AVAILABILITY_FIELDS) {
+    if (candidate[field] !== undefined && candidate[field] !== null && isTruthyFlag(candidate[field])) {
+      throw new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `${label} is not bookable (${field}=${String(candidate[field])}).`,
+      );
+    }
+  }
+
+  for (const field of POSITIVE_AVAILABILITY_FIELDS) {
+    const val = candidate[field];
+    if (val === undefined || val === null) continue;
+    if (typeof val === "boolean") {
+      if (!val) {
+        throw new BookingSafetyError("OFFER_UNAVAILABLE", `${label} is not available (${field}=false).`);
+      }
+      continue;
+    }
+    if (typeof val === "number") {
+      parsePositiveCount(val, field, label);
+      continue;
+    }
+    if (typeof val === "string") {
+      const norm = normalizeStatusToken(val);
+      if (norm === "true" || norm === "yes" || BOOKABLE_STATUSES.has(norm)) continue;
+      if (EXPIRED_STATUSES.has(norm)) {
+        throw new BookingSafetyError("QUOTE_EXPIRED", `${label} is expired (${field}='${val}').`);
+      }
+      const num = Number(val.trim());
+      if (val.trim() !== "" && Number.isFinite(num) && num > 0) continue;
+      throw new BookingSafetyError("OFFER_UNAVAILABLE", `${label} is not available (${field}='${val}').`);
+    }
+    throw new BookingSafetyError("OFFER_UNAVAILABLE", `${label} has invalid ${field}.`);
+  }
+
+  for (const field of INVENTORY_COUNT_FIELDS) {
+    const val = candidate[field];
+    if (val === undefined || val === null) continue;
+    if (isPlainObject(val)) {
+      assertOfferBookable(val, { label: `${label}.${field}`, nowMs });
+      for (const countKey of ["count", "remaining", "rooms", "quantity", "seats"]) {
+        if (val[countKey] !== undefined && val[countKey] !== null) {
+          parsePositiveCount(val[countKey], `${field}.${countKey}`, label);
+        }
+      }
+    } else {
+      parsePositiveCount(val, field, label);
+    }
+  }
+
+  const expiresAtMs = extractSupplierExpiryMs(candidate, label);
+  if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+    throw new BookingSafetyError(
+      "QUOTE_EXPIRED",
+      `${label} expired at ${new Date(expiresAtMs).toISOString()}.`,
+    );
+  }
+
+  return { expiresAtMs };
 }
 
 function safeDecimalAmountsEqual(a, b) {
@@ -413,6 +678,7 @@ function safeCanonicalComponentsEqual(candidate, expected) {
  */
 export class QuoteRegistry {
   #quotes = new Map();
+  #invalidatedQuotes = new Map();
   #approvals = new Map();
   #now;
   #defaultQuoteTtlMs;
@@ -440,25 +706,105 @@ export class QuoteRegistry {
   }
 
   /**
+   * Marks a registered supplier quote (and any composite quote referencing it in `components`)
+   * as invalidated/unbookable and invalidates all unused human approvals bound to it.
+   */
+  invalidateQuote(quoteId, { code = "OFFER_UNAVAILABLE", reason } = {}) {
+    if (typeof quoteId !== "string" || !quoteId.trim()) return;
+    const normalizedQuoteId = quoteId.trim();
+    const nowMs = this.#now();
+    const message =
+      reason || `Quote '${normalizedQuoteId}' is no longer bookable (${code}).`;
+
+    const affectedIds = new Set([normalizedQuoteId]);
+    for (const [id, q] of this.#quotes.entries()) {
+      if (
+        Array.isArray(q.components) &&
+        q.components.some((c) => typeof c.quoteId === "string" && c.quoteId.trim() === normalizedQuoteId)
+      ) {
+        affectedIds.add(id);
+      }
+    }
+
+    for (const id of affectedIds) {
+      this.#quotes.delete(id);
+      this.#invalidatedQuotes.set(
+        id,
+        Object.freeze({
+          code,
+          reason: id === normalizedQuoteId ? message : `${message} (invalidated component '${normalizedQuoteId}')`,
+          invalidatedAt: nowMs,
+        }),
+      );
+    }
+
+    for (const approval of this.#approvals.values()) {
+      if (affectedIds.has(approval.quoteId) && !approval.consumedAt) {
+        approval.invalidatedReason = code;
+      }
+    }
+  }
+
+  #assertQuoteActive(quote, nowMs, contextLabel) {
+    if (nowMs >= quote.expiresAt) {
+      throw new BookingSafetyError(
+        "QUOTE_EXPIRED",
+        `${contextLabel}: quote '${quote.quoteId}' expired at ${quote.expiresAtIso}. Re-quote from the supplier first.`,
+      );
+    }
+    if (Array.isArray(quote.components)) {
+      for (let i = 0; i < quote.components.length; i += 1) {
+        const comp = quote.components[i];
+        const compExpMs = extractSupplierExpiryMs(comp, `${quote.quoteId}.components[${i}]`);
+        if (compExpMs !== null && nowMs >= compExpMs) {
+          throw new BookingSafetyError(
+            "QUOTE_EXPIRED",
+            `${contextLabel}: component ${i} of quote '${quote.quoteId}' expired at ${new Date(compExpMs).toISOString()}.`,
+          );
+        }
+        if (typeof comp.quoteId === "string" && comp.quoteId.trim()) {
+          const compId = comp.quoteId.trim();
+          const compInv = this.#invalidatedQuotes.get(compId);
+          if (compInv) {
+            throw new BookingSafetyError(
+              compInv.code,
+              `${contextLabel}: component quote '${compId}' is no longer bookable (${compInv.reason}).`,
+            );
+          }
+          const compQuote = this.#quotes.get(compId);
+          if (compQuote && nowMs >= compQuote.expiresAt) {
+            throw new BookingSafetyError(
+              "QUOTE_EXPIRED",
+              `${contextLabel}: component quote '${compId}' expired at ${compQuote.expiresAtIso}.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Registers (or updates on supplier re-quote) a supplier quote directly from a verified
    * supplier API response. Computes `priceChanged`, `itineraryChanged`, per-currency `totals`,
-   * and canonical `snapshotDigest` deterministically from host-stored snapshots, and invalidates
-   * prior unused approvals whenever pricing, currency, provider, components, or itinerary change.
+   * and canonical `snapshotDigest` deterministically from host-stored snapshots, enforces
+   * availability and supplier `expires_at` (clamping quote TTL to never exceed supplier expiry),
+   * and invalidates prior unused approvals whenever pricing, currency, provider, components,
+   * availability, or itinerary change.
    */
-  registerSupplierQuote({
-    quoteId,
-    provider,
-    amount,
-    currency,
-    totals,
-    itinerary,
-    expiresAt,
-    previousQuoteId,
-    previousAmount,
-    previousCurrency,
-    previousTotals,
-    components,
-  }) {
+  registerSupplierQuote(quoteInput = {}) {
+    const {
+      quoteId,
+      provider,
+      amount,
+      currency,
+      totals,
+      itinerary,
+      previousQuoteId,
+      previousAmount,
+      previousCurrency,
+      previousTotals,
+      components,
+    } = quoteInput;
     if (typeof quoteId !== "string" || !quoteId.trim()) {
       throw new BookingSafetyError("INVALID_QUOTE", "quoteId must be a non-empty string.");
     }
@@ -468,6 +814,31 @@ export class QuoteRegistry {
 
     const normalizedQuoteId = quoteId.trim();
     const normalizedProvider = provider.trim();
+    const normalizedPreviousQuoteId =
+      typeof previousQuoteId === "string" && previousQuoteId.trim() ? previousQuoteId.trim() : null;
+    const existing =
+      this.#quotes.get(normalizedQuoteId) ??
+      (normalizedPreviousQuoteId ? this.#quotes.get(normalizedPreviousQuoteId) : null);
+
+    const nowMs = this.#now();
+    const expiryCandidates = [];
+
+    // Validate top-level availability and supplier expiry before registering.
+    try {
+      const { expiresAtMs: topExpiresAtMs } = assertOfferBookable(quoteInput, {
+        label: `Quote '${normalizedQuoteId}'`,
+        nowMs,
+      });
+      if (topExpiresAtMs !== null) {
+        expiryCandidates.push(topExpiresAtMs);
+      }
+    } catch (err) {
+      if (err instanceof BookingSafetyError && existing) {
+        this.invalidateQuote(existing.quoteId, { code: err.code, reason: err.message });
+      }
+      throw err;
+    }
+
     const frozenItinerary = normalizeItinerary(itinerary, "itinerary");
     if (this.#requireItinerary && frozenItinerary === null) {
       throw new BookingSafetyError(
@@ -476,7 +847,46 @@ export class QuoteRegistry {
       );
     }
 
+    if (Array.isArray(components)) {
+      for (let idx = 0; idx < components.length; idx += 1) {
+        const rawComp = components[idx];
+        if (!isPlainObject(rawComp)) continue;
+        try {
+          const { expiresAtMs: compExpiresAtMs } = assertOfferBookable(rawComp, {
+            label: `Quote '${normalizedQuoteId}' component[${idx}]`,
+            nowMs,
+          });
+          if (compExpiresAtMs !== null) {
+            expiryCandidates.push(compExpiresAtMs);
+          }
+          if (typeof rawComp.quoteId === "string" && rawComp.quoteId.trim()) {
+            const compId = rawComp.quoteId.trim();
+            const compInv = this.#invalidatedQuotes.get(compId);
+            if (compInv) {
+              throw new BookingSafetyError(compInv.code, compInv.reason);
+            }
+            const refQuote = this.#quotes.get(compId);
+            if (refQuote) {
+              if (nowMs >= refQuote.expiresAt) {
+                throw new BookingSafetyError(
+                  "QUOTE_EXPIRED",
+                  `Quote '${normalizedQuoteId}' component '${compId}' expired at ${refQuote.expiresAtIso}.`,
+                );
+              }
+              expiryCandidates.push(refQuote.expiresAt);
+            }
+          }
+        } catch (err) {
+          if (err instanceof BookingSafetyError && existing) {
+            this.invalidateQuote(existing.quoteId, { code: err.code, reason: err.message });
+          }
+          throw err;
+        }
+      }
+    }
+
     const frozenComponents = normalizeComponents(components);
+
     const hasScalarAmount = amount !== undefined && amount !== null;
     const hasScalarCurrency = currency !== undefined && currency !== null;
     if (hasScalarAmount !== hasScalarCurrency) {
@@ -558,13 +968,23 @@ export class QuoteRegistry {
     const resolvedCurrency = mixedCurrency ? null : resolvedTotals[0].currency;
     const displayTotal = formatTotals(resolvedTotals);
 
-    const nowMs = this.#now();
-    const expiresAtMs = normalizeTimestampMs(expiresAt, nowMs + this.#defaultQuoteTtlMs, "expiresAt");
-    const normalizedPreviousQuoteId =
-      typeof previousQuoteId === "string" && previousQuoteId.trim() ? previousQuoteId.trim() : null;
-    const existing =
-      this.#quotes.get(normalizedQuoteId) ??
-      (normalizedPreviousQuoteId ? this.#quotes.get(normalizedPreviousQuoteId) : null);
+    // Clamp quote TTL so it never exceeds registry default TTL OR any supplier/component expires_at.
+    let expiresAtMs = nowMs + this.#defaultQuoteTtlMs;
+    for (const candidateMs of expiryCandidates) {
+      expiresAtMs = Math.min(expiresAtMs, candidateMs);
+    }
+    if (expiresAtMs <= nowMs) {
+      if (existing) {
+        this.invalidateQuote(existing.quoteId, {
+          code: "QUOTE_EXPIRED",
+          reason: `Quote '${normalizedQuoteId}' expired at ${new Date(expiresAtMs).toISOString()}.`,
+        });
+      }
+      throw new BookingSafetyError(
+        "QUOTE_EXPIRED",
+        `Quote '${normalizedQuoteId}' expired at ${new Date(expiresAtMs).toISOString()}.`,
+      );
+    }
 
     let baselineTotals = existing ? existing.totals : null;
     if (previousTotals !== undefined && previousTotals !== null) {
@@ -615,6 +1035,7 @@ export class QuoteRegistry {
       ...(frozenComponents ? { components: frozenComponents } : {}),
     });
 
+    this.#invalidatedQuotes.delete(normalizedQuoteId);
     this.#quotes.set(normalizedQuoteId, record);
 
     // Any change to price, currency, provider, itinerary, or components immediately invalidates
@@ -652,6 +1073,10 @@ export class QuoteRegistry {
    */
   recordHumanApproval({ quoteId, ttlMs, nonce, expectedItinerary, expectedSnapshotDigest } = {}) {
     const normalizedQuoteId = typeof quoteId === "string" ? quoteId.trim() : "";
+    const invalidated = normalizedQuoteId ? this.#invalidatedQuotes.get(normalizedQuoteId) : null;
+    if (invalidated) {
+      throw new BookingSafetyError(invalidated.code, invalidated.reason);
+    }
     const quote = normalizedQuoteId ? this.#quotes.get(normalizedQuoteId) : null;
     if (!quote) {
       throw new BookingSafetyError(
@@ -661,12 +1086,7 @@ export class QuoteRegistry {
     }
 
     const nowMs = this.#now();
-    if (nowMs > quote.expiresAt) {
-      throw new BookingSafetyError(
-        "QUOTE_EXPIRED",
-        `Cannot approve expired quote '${quoteId}' (expired at ${quote.expiresAtIso}). Re-quote from the supplier first.`,
-      );
-    }
+    this.#assertQuoteActive(quote, nowMs, `Cannot approve quote '${quoteId}'`);
 
     if (expectedSnapshotDigest !== undefined && expectedSnapshotDigest !== quote.snapshotDigest) {
       throw new BookingSafetyError(
@@ -758,7 +1178,16 @@ export class QuoteRegistry {
       throw new BookingSafetyError("UNKNOWN_QUOTE", `Blocked ${action}: missing valid quoteId.`);
     }
 
-    const quote = this.#quotes.get(quoteId.trim());
+    const normalizedQuoteId = quoteId.trim();
+    const invalidated = this.#invalidatedQuotes.get(normalizedQuoteId);
+    if (invalidated) {
+      throw new BookingSafetyError(
+        invalidated.code,
+        `Blocked ${action}: ${invalidated.reason}`,
+      );
+    }
+
+    const quote = this.#quotes.get(normalizedQuoteId);
     if (!quote) {
       throw new BookingSafetyError(
         "UNKNOWN_QUOTE",
@@ -767,12 +1196,7 @@ export class QuoteRegistry {
     }
 
     const nowMs = this.#now();
-    if (nowMs > quote.expiresAt) {
-      throw new BookingSafetyError(
-        "QUOTE_EXPIRED",
-        `Blocked ${action} on ${quote.provider}: quote '${quote.quoteId}' expired at ${quote.expiresAtIso}.`,
-      );
-    }
+    this.#assertQuoteActive(quote, nowMs, `Blocked ${action} on ${quote.provider}`);
 
     if (expectedProvider !== undefined && expectedProvider !== quote.provider) {
       throw new BookingSafetyError(
@@ -932,7 +1356,7 @@ export class QuoteRegistry {
       );
     }
 
-    if (nowMs > storedApproval.expiresAt) {
+    if (nowMs >= storedApproval.expiresAt) {
       throw new BookingSafetyError(
         "APPROVAL_EXPIRED",
         `Blocked ${action} on ${quote.provider}: human approval expired at ${storedApproval.expiresAtIso}. Request fresh confirmation.`,
@@ -970,6 +1394,16 @@ export function registerSupplierQuote(registry, quoteInput) {
     );
   }
   return registry.registerSupplierQuote(quoteInput);
+}
+
+export function invalidateSupplierQuote(registry, quoteId, opts) {
+  if (!(registry instanceof QuoteRegistry)) {
+    throw new BookingSafetyError(
+      "INVALID_HOST_CONTEXT",
+      "invalidateSupplierQuote requires a host-owned QuoteRegistry instance.",
+    );
+  }
+  return registry.invalidateQuote(quoteId, opts);
 }
 
 export function recordHumanApproval(registry, approvalInput) {

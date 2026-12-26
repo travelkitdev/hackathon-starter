@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { TRAVEL_AGENT_TOOLS, buildHotelQuoteId } from "../examples/openai-tools.mjs";
 import {
@@ -9,6 +14,7 @@ import {
   searchMockHotels,
 } from "../src/client.mjs";
 import { runTravelAgentDemo } from "../src/demo.mjs";
+import { loadEnvFile, parseEnvContent } from "../src/env.mjs";
 import {
   BookingSafetyError,
   QuoteRegistry,
@@ -1288,4 +1294,673 @@ test("regression: runTravelAgentDemo preserves mixed-currency hotel totals and d
   ]);
   assert.equal(currencyFlipBlocked.gateOutcome.approved, false);
   assert.equal(currencyFlipBlocked.gateOutcome.code, "PRICE_CHANGE_RECONFIRM_REQUIRED");
+});
+
+function createCustomDemoFetch({
+  flightStatus = 201,
+  flightOffers = [{ id: "off_ok_1", total_amount: "215.00", total_currency: "EUR" }],
+  hotelsResponse = [
+    {
+      property_id: "10001",
+      status: "available",
+      rooms: [
+        {
+          id: "room_std",
+          status: "available",
+          rates: [
+            {
+              id: "rate_std",
+              status: "available",
+              available_rooms: 4,
+              occupancy_pricing: {
+                "2": {
+                  totals: {
+                    inclusive: { request_currency: { value: "300.00", currency: "EUR" } },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  priceCheckResponse = { status: "matched" },
+} = {}) {
+  return async (url, init) => {
+    const target = String(url);
+    if (target.includes("mcp.travelkit.dev")) {
+      const body = JSON.parse(init.body);
+      if (body.params.name === "airport_distance") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { structuredContent: { from: "LHR", to: "IST", greatCircleKm: 2488.3 } },
+        });
+      }
+      if (body.params.name === "decode_acriss") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { structuredContent: { code: "CDAR" } },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { structuredContent: { ics: "BEGIN:VCALENDAR\r\nEND:VCALENDAR" } },
+      });
+    }
+    if (target.includes("/duffel/air/offer_requests")) {
+      return Response.json({ data: { id: "orq_custom", offers: flightOffers } }, { status: flightStatus });
+    }
+    if (target.includes("/expedia-rapid/v3/properties/availability")) {
+      return Response.json(hotelsResponse, { status: 200 });
+    }
+    if (target.includes("/expedia-rapid/v3/properties/")) {
+      return Response.json(priceCheckResponse, { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${target}`);
+  };
+}
+
+test("regression: sold_out and unavailable hotel rooms are rejected across demo, openai-tools, and QuoteRegistry", async () => {
+  const unavailableRoomVariants = [
+    {
+      label: "room status sold_out",
+      hotelsResponse: [
+        {
+          property_id: "10001",
+          rooms: [
+            {
+              id: "room_sold",
+              status: "sold_out",
+              rates: [
+                {
+                  id: "rate_1",
+                  occupancy_pricing: {
+                    "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: "rate status sold_out",
+      hotelsResponse: [
+        {
+          property_id: "10001",
+          rooms: [
+            {
+              id: "room_1",
+              rates: [
+                {
+                  id: "rate_sold",
+                  status: "sold_out",
+                  occupancy_pricing: {
+                    "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: "room available=false",
+      hotelsResponse: [
+        {
+          property_id: "10001",
+          rooms: [
+            {
+              id: "room_unavail",
+              available: false,
+              rates: [
+                {
+                  id: "rate_1",
+                  occupancy_pricing: {
+                    "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: "rate rooms_available=0",
+      hotelsResponse: [
+        {
+          property_id: "10001",
+          rooms: [
+            {
+              id: "room_zero",
+              rates: [
+                {
+                  id: "rate_zero",
+                  status: "available",
+                  rooms_available: 0,
+                  occupancy_pricing: {
+                    "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: "rate inventory=0",
+      hotelsResponse: [
+        {
+          property_id: "10001",
+          rooms: [
+            {
+              id: "room_inv0",
+              rates: [
+                {
+                  id: "rate_inv0",
+                  inventory: 0,
+                  occupancy_pricing: {
+                    "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+
+  // 1. Demo fails closed for every sold_out / unavailable room variant — never quoted, never approved
+  for (const variant of unavailableRoomVariants) {
+    const registry = new QuoteRegistry();
+    await assert.rejects(
+      () =>
+        runTravelAgentDemo({
+          fetchImpl: createCustomDemoFetch({ hotelsResponse: variant.hotelsResponse }),
+          quoteRegistry: registry,
+          confirmedByHuman: true,
+        }),
+      (err) => err instanceof BookingSafetyError && err.code === "OFFER_UNAVAILABLE",
+      `Expected OFFER_UNAVAILABLE for ${variant.label}`,
+    );
+    assert.equal(registry.listQuotes().length, 0, `No quote should be registered for ${variant.label}`);
+  }
+
+  // 2. When room[0] is sold_out and room[1] is available, demo skips sold_out room and selects room[1]
+  const mixedRoomsFetch = createCustomDemoFetch({
+    hotelsResponse: [
+      {
+        property_id: "10001",
+        status: "available",
+        rooms: [
+          {
+            id: "room_sold_out",
+            status: "sold_out",
+            rates: [
+              {
+                id: "rate_cheap_sold",
+                status: "sold_out",
+                available_rooms: 0,
+                occupancy_pricing: {
+                  "2": { totals: { inclusive: { request_currency: { value: "100.00", currency: "EUR" } } } },
+                },
+              },
+            ],
+          },
+          {
+            id: "room_open",
+            status: "available",
+            rates: [
+              {
+                id: "rate_open",
+                status: "available",
+                available_rooms: 2,
+                occupancy_pricing: {
+                  "2": { totals: { inclusive: { request_currency: { value: "350.00", currency: "EUR" } } } },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  const selectedAvailable = await runTravelAgentDemo({
+    fetchImpl: mixedRoomsFetch,
+    confirmedByHuman: true,
+  });
+  assert.equal(selectedAvailable.gateOutcome.approved, true);
+  assert.equal(selectedAvailable.quote.hotelAmount, "350.00");
+  assert.equal(selectedAvailable.quote.itinerary.hotel.roomId, "room_open");
+
+  // 3. price_check returning status: "sold_out" fails closed and invalidates previously registered quotes
+  const priceCheckSoldOutRegistry = new QuoteRegistry();
+  const priceCheckSoldOutFetch = createCustomDemoFetch({
+    hotelsResponse: [
+      {
+        property_id: "99002",
+        status: "available",
+        rooms: [
+          {
+            id: "room_std",
+            status: "available",
+            rates: [
+              {
+                id: "rate_std",
+                status: "available",
+                available_rooms: 2,
+                occupancy_pricing: {
+                  "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                },
+                bed_groups: {
+                  bg1: {
+                    links: { price_check: { href: "/v3/properties/99002/price-check" } },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    priceCheckResponse: { status: "sold_out" },
+  });
+  await assert.rejects(
+    () =>
+      runTravelAgentDemo({
+        fetchImpl: priceCheckSoldOutFetch,
+        propertyId: "99002",
+        quoteRegistry: priceCheckSoldOutRegistry,
+        confirmedByHuman: true,
+        reconfirmedAfterPriceChange: true,
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "OFFER_UNAVAILABLE",
+  );
+  // Hotel and composite trip quotes must be invalidated in QuoteRegistry
+  assert.equal(
+    priceCheckSoldOutRegistry.listQuotes().some((q) => q.quoteId.startsWith("hotel:") || q.quoteId.startsWith("trip:")),
+    false,
+  );
+
+  // 4. TRAVEL_AGENT_TOOLS search_hotels_mock never registers a sold_out room and rejects confirmation
+  const toolsRegistry = new QuoteRegistry();
+  const searchHotelsTool = TRAVEL_AGENT_TOOLS.find((t) => t.name === "search_hotels_mock");
+  const confirmTool = TRAVEL_AGENT_TOOLS.find((t) => t.name === "confirm_booking");
+  await searchHotelsTool.execute(
+    { propertyId: "10001", checkin: "2027-06-01", checkout: "2027-06-03", occupancy: "2" },
+    {
+      quoteRegistry: toolsRegistry,
+      fetchImpl: async () =>
+        Response.json(
+          [
+            {
+              property_id: "10001",
+              rooms: [
+                {
+                  id: "room_sold",
+                  status: "sold_out",
+                  rates: [
+                    {
+                      id: "rate_sold",
+                      status: "sold_out",
+                      available_rooms: 0,
+                      occupancy_pricing: {
+                        "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          { status: 200 },
+        ),
+    },
+  );
+  const soldOutQuoteId = buildHotelQuoteId({
+    propertyId: "10001",
+    checkin: "2027-06-01",
+    checkout: "2027-06-03",
+    occupancy: "2",
+  });
+  assert.equal(toolsRegistry.getQuote(soldOutQuoteId), null);
+  await assert.rejects(
+    () => confirmTool.execute({ quoteId: soldOutQuoteId }, { quoteRegistry: toolsRegistry }),
+    (err) => err instanceof BookingSafetyError && err.code === "UNKNOWN_QUOTE",
+  );
+
+  // 5. QuoteRegistry.registerSupplierQuote directly rejects sold_out / unavailable quotes
+  const directRegistry = new QuoteRegistry();
+  for (const badFields of [
+    { status: "sold_out" },
+    { available: false },
+    { rooms_available: 0 },
+    { available_rooms: 0 },
+    { inventory: 0 },
+  ]) {
+    assert.throws(
+      () =>
+        registerSupplierQuote(directRegistry, {
+          quoteId: "hotel:bad",
+          provider: "expedia-rapid",
+          amount: "300.00",
+          currency: "EUR",
+          ...badFields,
+        }),
+      (err) => err instanceof BookingSafetyError && err.code === "OFFER_UNAVAILABLE",
+    );
+  }
+  assert.equal(directRegistry.listQuotes().length, 0);
+});
+
+test("regression: expired supplier offers (2020-01-01T00:00:00Z) are rejected everywhere and quote TTL is clamped", async () => {
+  // 1. Demo rejects flight expired in 2020 — never quoted, never approved
+  const demoRegistry = new QuoteRegistry();
+  await assert.rejects(
+    () =>
+      runTravelAgentDemo({
+        fetchImpl: createCustomDemoFetch({
+          flightOffers: [
+            {
+              id: "off_expired_2020",
+              total_amount: "215.00",
+              total_currency: "EUR",
+              expires_at: "2020-01-01T00:00:00Z",
+            },
+          ],
+        }),
+        quoteRegistry: demoRegistry,
+        confirmedByHuman: true,
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
+  );
+  assert.equal(demoRegistry.listQuotes().length, 0);
+
+  // 2. Demo rejects hotel rate expired in 2020 — never quoted, never approved
+  const hotelExpiredRegistry = new QuoteRegistry();
+  await assert.rejects(
+    () =>
+      runTravelAgentDemo({
+        fetchImpl: createCustomDemoFetch({
+          hotelsResponse: [
+            {
+              property_id: "10001",
+              rooms: [
+                {
+                  id: "room_std",
+                  rates: [
+                    {
+                      id: "rate_expired",
+                      status: "available",
+                      available_rooms: 3,
+                      expires_at: "2020-01-01T00:00:00Z",
+                      occupancy_pricing: {
+                        "2": { totals: { inclusive: { request_currency: { value: "300.00", currency: "EUR" } } } },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        quoteRegistry: hotelExpiredRegistry,
+        confirmedByHuman: true,
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
+  );
+  assert.equal(hotelExpiredRegistry.listQuotes().length, 0);
+
+  // 3. TRAVEL_AGENT_TOOLS search_flights_mock never registers a flight expired in 2020
+  const toolsRegistry = new QuoteRegistry();
+  const searchFlightsTool = TRAVEL_AGENT_TOOLS.find((t) => t.name === "search_flights_mock");
+  await searchFlightsTool.execute(
+    { origin: "LHR", destination: "IST", departureDate: "2027-06-15" },
+    {
+      quoteRegistry: toolsRegistry,
+      fetchImpl: async () =>
+        Response.json(
+          {
+            data: {
+              offers: [
+                {
+                  id: "off_2020_stale",
+                  total_amount: "199.00",
+                  total_currency: "EUR",
+                  expires_at: "2020-01-01T00:00:00Z",
+                },
+              ],
+            },
+          },
+          { status: 201 },
+        ),
+    },
+  );
+  assert.equal(toolsRegistry.getQuote("off_2020_stale"), null);
+
+  // 4. QuoteRegistry rejects expired quotes on registerSupplierQuote and clamps quote TTL to supplier expires_at
+  let clock = Date.parse("2027-06-01T10:00:00.000Z");
+  const clampedRegistry = new QuoteRegistry({
+    now: () => clock,
+    defaultQuoteTtlMs: 15 * 60_000,
+    defaultApprovalTtlMs: 5 * 60_000,
+  });
+
+  for (const field of ["expiresAt", "expires_at", "quoteExpiresAt"]) {
+    assert.throws(
+      () =>
+        registerSupplierQuote(clampedRegistry, {
+          quoteId: `off_past_${field}`,
+          provider: "duffel",
+          amount: "215.00",
+          currency: "EUR",
+          [field]: "2020-01-01T00:00:00Z",
+        }),
+      (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
+    );
+  }
+  assert.equal(clampedRegistry.listQuotes().length, 0);
+
+  // Supplier expires in 30s (< 15m defaultQuoteTtlMs) -> clamped on BOTH component and composite trip quote
+  const supplierDeadline = clock + 30_000;
+  const flightQ = registerSupplierQuote(clampedRegistry, {
+    quoteId: "flight:short_ttl",
+    provider: "duffel",
+    amount: "215.00",
+    currency: "EUR",
+    expires_at: new Date(supplierDeadline).toISOString(),
+  });
+  const hotelQ = registerSupplierQuote(clampedRegistry, {
+    quoteId: "hotel:normal_ttl",
+    provider: "expedia-rapid",
+    amount: "300.00",
+    currency: "EUR",
+  });
+  const tripQ = registerSupplierQuote(clampedRegistry, {
+    quoteId: "trip:clamped",
+    provider: "duffel + expedia-rapid",
+    components: [
+      { kind: "flight", quoteId: flightQ.quoteId, amount: "215.00", currency: "EUR" },
+      { kind: "hotel", quoteId: hotelQ.quoteId, amount: "300.00", currency: "EUR" },
+    ],
+  });
+  assert.equal(flightQ.expiresAt, supplierDeadline);
+  assert.equal(tripQ.expiresAt, supplierDeadline);
+
+  const approval = recordHumanApproval(clampedRegistry, { quoteId: "trip:clamped" });
+  assert.equal(approval.expiresAt, supplierDeadline);
+
+  // Advance clock past supplier 30s expiry (still well within default 5m approval / 15m quote TTL)
+  clock += 31_000;
+  assert.throws(
+    () => recordHumanApproval(clampedRegistry, { quoteId: "trip:clamped" }),
+    (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
+  );
+  assert.throws(
+    () =>
+      assertBookingConfirmation({
+        quoteId: "trip:clamped",
+        quoteRegistry: clampedRegistry,
+        approvalNonce: approval.nonce,
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
+  );
+});
+
+test("regression: live mock returning offers: [] fails closed instead of fabricating a 249 EUR flight", async () => {
+  for (const status of [200, 201]) {
+    const registry = new QuoteRegistry();
+    await assert.rejects(
+      () =>
+        runTravelAgentDemo({
+          fetchImpl: createCustomDemoFetch({ flightStatus: status, flightOffers: [] }),
+          quoteRegistry: registry,
+          confirmedByHuman: true,
+        }),
+      (err) => err instanceof BookingSafetyError && err.code === "NO_BOOKABLE_OFFERS",
+    );
+    assert.equal(registry.listQuotes().length, 0);
+  }
+
+  // Missing total_amount/total_currency also fails closed (never defaults to 249.00 EUR)
+  const missingPriceRegistry = new QuoteRegistry();
+  await assert.rejects(
+    () =>
+      runTravelAgentDemo({
+        fetchImpl: createCustomDemoFetch({ flightOffers: [{ id: "off_no_price" }] }),
+        quoteRegistry: missingPriceRegistry,
+        confirmedByHuman: true,
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "INVALID_QUOTE",
+  );
+  assert.equal(missingPriceRegistry.listQuotes().length, 0);
+
+  // Even if OFFLINE=1 is set in env, an explicit live/mock fetchImpl returning offers: [] still fails closed
+  const prevOffline = process.env.OFFLINE;
+  try {
+    process.env.OFFLINE = "1";
+    await assert.rejects(
+      () =>
+        runTravelAgentDemo({
+          fetchImpl: createCustomDemoFetch({ flightStatus: 200, flightOffers: [] }),
+          confirmedByHuman: true,
+        }),
+      (err) => err instanceof BookingSafetyError && err.code === "NO_BOOKABLE_OFFERS",
+    );
+  } finally {
+    if (prevOffline === undefined) delete process.env.OFFLINE;
+    else process.env.OFFLINE = prevOffline;
+  }
+
+  // Explicit offline fixture mode works end-to-end without network and still enforces HITL gate
+  const offlineBlocked = await runTravelAgentDemo({ offline: true, confirmedByHuman: false });
+  assert.equal(offlineBlocked.offlineMode, true);
+  assert.equal(offlineBlocked.gateOutcome.approved, false);
+  assert.equal(offlineBlocked.gateOutcome.code, "CONFIRMATION_REQUIRED");
+
+  const offlineApproved = await runTravelAgentDemo({ offline: true, confirmedByHuman: true });
+  assert.equal(offlineApproved.offlineMode, true);
+  assert.equal(offlineApproved.gateOutcome.approved, true);
+  assert.equal(offlineApproved.gateOutcome.quotedAmount, "515.00");
+});
+
+test("regression: loadEnvFile loads .env values cleanly and preserves existing process.env precedence", () => {
+  const parsed = parseEnvContent(
+    [
+      "\uFEFF# Full-line comment",
+      "TRAVELKIT_MCP_URL=http://127.0.0.1:8787/mcp # inline comment",
+      "export TRAVELKIT_MOCK_URL='http://127.0.0.1:4010' # quoted inline",
+      'DUFFEL_DEMO_TOKEN="duffel_test_#keep\\nline2" # double quoted',
+      "EXPEDIA_DEMO_KEY=`tk_backtick_key`",
+      "URL_WITH_HASH=https://example.com/path#anchor",
+      "WITH_EQUALS=a=b=c",
+      "EMPTY_VAL=",
+      "   # indented comment",
+    ].join("\r\n"),
+  );
+
+  assert.deepEqual(parsed, {
+    TRAVELKIT_MCP_URL: "http://127.0.0.1:8787/mcp",
+    TRAVELKIT_MOCK_URL: "http://127.0.0.1:4010",
+    DUFFEL_DEMO_TOKEN: "duffel_test_#keep\nline2",
+    EXPEDIA_DEMO_KEY: "tk_backtick_key",
+    URL_WITH_HASH: "https://example.com/path#anchor",
+    WITH_EQUALS: "a=b=c",
+    EMPTY_VAL: "",
+  });
+
+  const tempDir = mkdtempSync(join(tmpdir(), "travelkit-env-test-"));
+  try {
+    const envPath = join(tempDir, ".env");
+    writeFileSync(
+      envPath,
+      [
+        "# Local sandbox overrides",
+        "TRAVELKIT_MOCK_URL=http://127.0.0.1:4010",
+        'export DUFFEL_DEMO_TOKEN="duffel_from_dotenv"',
+        "EXPEDIA_DEMO_KEY='expedia_from_dotenv'",
+        "EXPEDIA_DEMO_SECRET=secret_from_dotenv # trailing comment",
+        "PRESERVED_EMPTY=should_not_overwrite",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // Direct loadEnvFile test: existing target env vars take precedence
+    const targetEnv = {
+      EXPEDIA_DEMO_KEY: "expedia_from_shell",
+      PRESERVED_EMPTY: "",
+    };
+    const res = loadEnvFile({ path: envPath, env: targetEnv });
+    assert.equal(res.loaded, true);
+    assert.equal(targetEnv.TRAVELKIT_MOCK_URL, "http://127.0.0.1:4010");
+    assert.equal(targetEnv.DUFFEL_DEMO_TOKEN, "duffel_from_dotenv");
+    assert.equal(targetEnv.EXPEDIA_DEMO_SECRET, "secret_from_dotenv");
+    assert.equal(targetEnv.EXPEDIA_DEMO_KEY, "expedia_from_shell");
+    assert.equal(targetEnv.PRESERVED_EMPTY, "");
+
+    // Missing file returns loaded: false without throwing
+    const missing = loadEnvFile({ path: join(tempDir, ".env.missing"), env: {} });
+    assert.equal(missing.loaded, false);
+
+    // Subprocess integration test: importing src/demo.mjs and examples/openai-tools.mjs
+    // automatically loads cwd/.env without overwriting variables already set in process.env.
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+    const demoUrl = pathToFileURL(join(repoRoot, "src/demo.mjs")).href;
+    const toolsUrl = pathToFileURL(join(repoRoot, "examples/openai-tools.mjs")).href;
+
+    for (const moduleUrl of [demoUrl, toolsUrl]) {
+      const childEnv = { ...process.env };
+      delete childEnv.TRAVELKIT_MOCK_URL;
+      delete childEnv.DUFFEL_DEMO_TOKEN;
+      delete childEnv.EXPEDIA_DEMO_SECRET;
+      childEnv.EXPEDIA_DEMO_KEY = "expedia_from_shell";
+
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `await import(${JSON.stringify(moduleUrl)}); console.log(JSON.stringify({ mock: process.env.TRAVELKIT_MOCK_URL, duffel: process.env.DUFFEL_DEMO_TOKEN, expediaKey: process.env.EXPEDIA_DEMO_KEY, expediaSecret: process.env.EXPEDIA_DEMO_SECRET }));`,
+        ],
+        { cwd: tempDir, env: childEnv, encoding: "utf8" },
+      );
+      assert.deepEqual(JSON.parse(out.trim()), {
+        mock: "http://127.0.0.1:4010",
+        duffel: "duffel_from_dotenv",
+        expediaKey: "expedia_from_shell",
+        expediaSecret: "secret_from_dotenv",
+      });
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

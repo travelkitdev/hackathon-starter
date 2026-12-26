@@ -7,6 +7,10 @@
  * Runs natively on Node.js >= 22 using built-in `fetch`, `AbortSignal.timeout`, and `crypto`.
  */
 
+import { loadEnvFile } from "./env.mjs";
+
+loadEnvFile();
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 

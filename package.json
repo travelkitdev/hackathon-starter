@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/demo.mjs",
     "start:price-change": "node src/demo.mjs --scenario=price-changed",
+    "start:offline": "node src/demo.mjs --offline",
     "test": "node --test test/*.test.mjs"
   },
   "keywords": [

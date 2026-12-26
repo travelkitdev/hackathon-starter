@@ -3,16 +3,38 @@
  * Wire these directly into your LLM tool-calling loop — zero provider API keys needed.
  *
  * Security model:
- * - Search tools propagate the host's per-run UUID `sessionId` and register verified supplier
- *   quotes — including exact itinerary details (routes, dates, property, occupancy/passengers) —
- *   directly into the host's `QuoteRegistry` (when provided in `hostContext`).
+ * - Search tools propagate the host's per-run UUID `sessionId` and register verified,
+ *   bookable, non-expired supplier quotes — including exact itinerary details (routes,
+ *   dates, property, occupancy/passengers) — directly into the host's `QuoteRegistry`
+ *   (when provided in `hostContext`). Expired or `sold_out` / unavailable offers are
+ *   never registered as bookable quotes.
  * - `confirm_booking` accepts ONLY `quoteId` (plus optional display `summary`) from the LLM.
  *   It NEVER accepts `priceChanged`, `quotedAmount`, `currency`, `provider`, or `itinerary`
  *   overrides from model args; all quote totals, itinerary snapshot digests, price-drift
  *   detection, and single-use human approvals live strictly inside `hostContext`.
  */
+import { loadEnvFile } from "../src/env.mjs";
 import { callMcpTool, createSessionId, searchMockFlights, searchMockHotels } from "../src/client.mjs";
-import { QuoteRegistry, assertBookingConfirmation, registerSupplierQuote } from "../src/safety-gate.mjs";
+import {
+  BookingSafetyError,
+  QuoteRegistry,
+  assertBookingConfirmation,
+  assertOfferBookable,
+  invalidateSupplierQuote,
+  registerSupplierQuote,
+} from "../src/safety-gate.mjs";
+
+loadEnvFile();
+
+function minExpiryMs(...values) {
+  let earliest = null;
+  for (const val of values) {
+    if (typeof val === "number" && Number.isFinite(val)) {
+      earliest = earliest === null ? val : Math.min(earliest, val);
+    }
+  }
+  return earliest;
+}
 
 function parseOccupancyGuestCount(occupancy) {
   const raw = String(occupancy ?? "2").trim();
@@ -25,6 +47,129 @@ function parseOccupancyGuestCount(occupancy) {
         .filter(Boolean).length
     : 0;
   return Number.isFinite(adults) && adults > 0 ? adults + childCount : null;
+}
+
+function validateFlightOfferBookable(offer, nowMs) {
+  let expiresAtMs = assertOfferBookable(offer, {
+    label: `Flight offer '${String(offer?.id ?? "unknown")}'`,
+    nowMs,
+  }).expiresAtMs;
+  if (Array.isArray(offer?.slices)) {
+    for (let i = 0; i < offer.slices.length; i += 1) {
+      const slice = offer.slices[i];
+      if (!slice || typeof slice !== "object") continue;
+      expiresAtMs = minExpiryMs(
+        expiresAtMs,
+        assertOfferBookable(slice, { label: `Flight slice[${i}]`, nowMs }).expiresAtMs,
+      );
+      if (Array.isArray(slice.segments)) {
+        for (let j = 0; j < slice.segments.length; j += 1) {
+          const seg = slice.segments[j];
+          if (!seg || typeof seg !== "object") continue;
+          expiresAtMs = minExpiryMs(
+            expiresAtMs,
+            assertOfferBookable(seg, { label: `Flight segment[${i}][${j}]`, nowMs }).expiresAtMs,
+          );
+        }
+      }
+    }
+  }
+  return expiresAtMs;
+}
+
+function selectBookableHotelRate(prop, occupancy, nowMs) {
+  let lastError = null;
+  let propExpiryMs = null;
+  try {
+    propExpiryMs = assertOfferBookable(prop, {
+      label: `Hotel property '${String(prop?.property_id ?? "unknown")}'`,
+      nowMs,
+    }).expiresAtMs;
+  } catch (err) {
+    if (err instanceof BookingSafetyError) return { bookable: null, error: err };
+    throw err;
+  }
+
+  for (let rIdx = 0; rIdx < (prop?.rooms?.length ?? 0); rIdx += 1) {
+    const room = prop.rooms[rIdx];
+    let roomExpiryMs = null;
+    try {
+      roomExpiryMs = assertOfferBookable(room, {
+        label: `Hotel room '${String(room?.id ?? rIdx)}'`,
+        nowMs,
+      }).expiresAtMs;
+    } catch (err) {
+      if (err instanceof BookingSafetyError) {
+        lastError = lastError ?? err;
+        continue;
+      }
+      throw err;
+    }
+
+    for (let rtIdx = 0; rtIdx < (room?.rates?.length ?? 0); rtIdx += 1) {
+      const rate = room.rates[rtIdx];
+      let rateExpiryMs = null;
+      try {
+        rateExpiryMs = assertOfferBookable(rate, {
+          label: `Hotel rate '${String(rate?.id ?? rtIdx)}'`,
+          nowMs,
+        }).expiresAtMs;
+      } catch (err) {
+        if (err instanceof BookingSafetyError) {
+          lastError = lastError ?? err;
+          continue;
+        }
+        throw err;
+      }
+
+      const pricingMap = rate?.occupancy_pricing;
+      const occPricing =
+        pricingMap && typeof pricingMap === "object"
+          ? pricingMap[occupancy] ?? Object.values(pricingMap)[0]
+          : null;
+      let occExpiryMs = null;
+      if (occPricing && typeof occPricing === "object") {
+        try {
+          occExpiryMs = assertOfferBookable(occPricing, {
+            label: `Hotel occupancy pricing '${occupancy}'`,
+            nowMs,
+          }).expiresAtMs;
+        } catch (err) {
+          if (err instanceof BookingSafetyError) {
+            lastError = lastError ?? err;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const totalCur =
+        occPricing?.totals?.inclusive?.request_currency ??
+        occPricing?.totals?.inclusive?.billable_currency;
+      if (totalCur?.value !== undefined && totalCur?.value !== null && totalCur?.currency) {
+        return {
+          bookable: {
+            room,
+            rate,
+            amount: totalCur.value,
+            currency: totalCur.currency,
+            expiresAtMs: minExpiryMs(propExpiryMs, roomExpiryMs, rateExpiryMs, occExpiryMs),
+          },
+          error: null,
+        };
+      }
+    }
+  }
+
+  return {
+    bookable: null,
+    error:
+      lastError ??
+      new BookingSafetyError(
+        "OFFER_UNAVAILABLE",
+        `Hotel property '${String(prop?.property_id ?? "unknown")}' has no bookable rooms or rates.`,
+      ),
+  };
 }
 
 /**
@@ -87,8 +232,28 @@ export const TRAVEL_AGENT_TOOLS = [
         fetchImpl: hostContext.fetchImpl,
       });
       if (hostContext.quoteRegistry instanceof QuoteRegistry) {
+        const nowMs = hostContext.quoteRegistry.now();
         for (const offer of response?.data?.offers ?? []) {
-          if (offer?.id && offer?.total_amount && offer?.total_currency) {
+          if (!offer || typeof offer !== "object") continue;
+          const offerId = typeof offer.id === "string" ? offer.id.trim() : "";
+
+          let offerExpiresAtMs = null;
+          try {
+            offerExpiresAtMs = validateFlightOfferBookable(offer, nowMs);
+          } catch (err) {
+            if (err instanceof BookingSafetyError) {
+              if (offerId && hostContext.quoteRegistry.getQuote(offerId)) {
+                invalidateSupplierQuote(hostContext.quoteRegistry, offerId, {
+                  code: err.code,
+                  reason: err.message,
+                });
+              }
+              continue;
+            }
+            throw err;
+          }
+
+          if (offerId && offer.total_amount !== undefined && offer.total_amount !== null && offer.total_currency) {
             const slices = Array.isArray(offer.slices) && offer.slices.length > 0
               ? offer.slices.map((s) => ({
                   origin: s?.origin?.iata_code ?? s?.origin ?? args.origin,
@@ -114,14 +279,14 @@ export const TRAVEL_AGENT_TOOLS = [
                 ? offer.passengers.length
                 : requestedPassengerCount;
             registerSupplierQuote(hostContext.quoteRegistry, {
-              quoteId: offer.id,
+              quoteId: offerId,
               provider: "duffel",
               amount: offer.total_amount,
               currency: offer.total_currency,
-              expiresAt: offer.expires_at,
+              expiresAt: offerExpiresAtMs ?? offer.expires_at,
               itinerary: {
                 kind: "flight",
-                offerId: offer.id,
+                offerId,
                 origin: slices[0]?.origin ?? args.origin,
                 destination: slices[0]?.destination ?? args.destination,
                 departureDate: slices[0]?.departureDate ?? args.departureDate,
@@ -165,41 +330,42 @@ export const TRAVEL_AGENT_TOOLS = [
         fetchImpl: hostContext.fetchImpl,
       });
       if (hostContext.quoteRegistry instanceof QuoteRegistry && Array.isArray(response)) {
+        const nowMs = hostContext.quoteRegistry.now();
         for (const prop of response) {
-          const room = prop?.rooms?.[0];
-          const rate = room?.rates?.[0];
-          const pricingMap = rate?.occupancy_pricing;
-          const occPricing =
-            pricingMap && typeof pricingMap === "object"
-              ? pricingMap[occupancy] ?? Object.values(pricingMap)[0]
-              : null;
-          const totalCur =
-            occPricing?.totals?.inclusive?.request_currency ??
-            occPricing?.totals?.inclusive?.billable_currency;
-          if (prop?.property_id && totalCur?.value !== undefined && totalCur?.currency) {
-            const quoteId = buildHotelQuoteId({
-              propertyId: prop.property_id,
+          if (!prop?.property_id) continue;
+          const quoteId = buildHotelQuoteId({
+            propertyId: prop.property_id,
+            checkin: args.checkin,
+            checkout: args.checkout,
+            occupancy,
+          });
+          const { bookable, error } = selectBookableHotelRate(prop, occupancy, nowMs);
+          if (!bookable) {
+            if (hostContext.quoteRegistry.getQuote(quoteId)) {
+              invalidateSupplierQuote(hostContext.quoteRegistry, quoteId, {
+                code: error?.code ?? "OFFER_UNAVAILABLE",
+                reason: error?.message,
+              });
+            }
+            continue;
+          }
+          registerSupplierQuote(hostContext.quoteRegistry, {
+            quoteId,
+            provider: "expedia-rapid",
+            amount: bookable.amount,
+            currency: bookable.currency,
+            expiresAt: bookable.expiresAtMs ?? undefined,
+            itinerary: {
+              kind: "hotel",
+              propertyId: String(prop.property_id),
               checkin: args.checkin,
               checkout: args.checkout,
               occupancy,
-            });
-            registerSupplierQuote(hostContext.quoteRegistry, {
-              quoteId,
-              provider: "expedia-rapid",
-              amount: totalCur.value,
-              currency: totalCur.currency,
-              itinerary: {
-                kind: "hotel",
-                propertyId: String(prop.property_id),
-                checkin: args.checkin,
-                checkout: args.checkout,
-                occupancy,
-                guests: parseOccupancyGuestCount(occupancy),
-                ...(room?.id ? { roomId: String(room.id) } : {}),
-                ...(rate?.id ? { rateId: String(rate.id) } : {}),
-              },
-            });
-          }
+              guests: parseOccupancyGuestCount(occupancy),
+              ...(bookable.room?.id ? { roomId: String(bookable.room.id) } : {}),
+              ...(bookable.rate?.id ? { rateId: String(bookable.rate.id) } : {}),
+            },
+          });
         }
       }
       return response;
