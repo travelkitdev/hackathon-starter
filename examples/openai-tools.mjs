@@ -4,14 +4,36 @@
  *
  * Security model:
  * - Search tools propagate the host's per-run UUID `sessionId` and register verified supplier
- *   quotes directly into the host's `QuoteRegistry` (when provided in `hostContext`).
+ *   quotes — including exact itinerary details (routes, dates, property, occupancy/passengers) —
+ *   directly into the host's `QuoteRegistry` (when provided in `hostContext`).
  * - `confirm_booking` accepts ONLY `quoteId` (plus optional display `summary`) from the LLM.
- *   It NEVER accepts `priceChanged`, `quotedAmount`, `currency`, or `provider` from model args;
- *   all quote totals, price-drift detection, and single-use human approvals live strictly inside
- *   `hostContext.quoteRegistry` and `hostContext.approvalNonce` / `hostContext.approval`.
+ *   It NEVER accepts `priceChanged`, `quotedAmount`, `currency`, `provider`, or `itinerary`
+ *   overrides from model args; all quote totals, itinerary snapshot digests, price-drift
+ *   detection, and single-use human approvals live strictly inside `hostContext`.
  */
 import { callMcpTool, createSessionId, searchMockFlights, searchMockHotels } from "../src/client.mjs";
 import { QuoteRegistry, assertBookingConfirmation, registerSupplierQuote } from "../src/safety-gate.mjs";
+
+function parseOccupancyGuestCount(occupancy) {
+  const raw = String(occupancy ?? "2").trim();
+  const [adultsPart, childrenPart] = raw.split("-");
+  const adults = Number.parseInt(adultsPart, 10);
+  const childCount = childrenPart
+    ? childrenPart
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean).length
+    : 0;
+  return Number.isFinite(adults) && adults > 0 ? adults + childCount : null;
+}
+
+/**
+ * Builds an itinerary-scoped hotel quote ID so searches for distinct stay dates or occupancies
+ * on the same property never collide or share approval bindings.
+ */
+export function buildHotelQuoteId({ propertyId, checkin, checkout, occupancy = "2" }) {
+  return `expedia:${String(propertyId)}:${String(checkin)}:${String(checkout)}:occ${String(occupancy)}`;
+}
 
 export const TRAVEL_AGENT_TOOLS = [
   {
@@ -42,28 +64,71 @@ export const TRAVEL_AGENT_TOOLS = [
         origin: { type: "string" },
         destination: { type: "string" },
         departureDate: { type: "string", description: "YYYY-MM-DD" },
+        passengers: { type: "integer", minimum: 1, description: "Number of adult passengers (default 1)" },
+        cabinClass: { type: "string", description: "Cabin class (default economy)" },
       },
       required: ["origin", "destination", "departureDate"],
       additionalProperties: false,
     },
     execute: async (args, hostContext = {}) => {
       const sessionId = hostContext.sessionId || createSessionId();
+      const requestedPassengerCount =
+        Number.isInteger(args.passengers) && args.passengers > 0 ? args.passengers : 1;
+      const requestedPassengers = Array.from({ length: requestedPassengerCount }, () => ({ type: "adult" }));
+      const cabinClass = typeof args.cabinClass === "string" && args.cabinClass.trim() ? args.cabinClass.trim() : "economy";
+
       const response = await searchMockFlights({
         origin: args.origin,
         destination: args.destination,
         departureDate: args.departureDate,
+        passengers: requestedPassengers,
+        cabinClass,
         sessionId,
         fetchImpl: hostContext.fetchImpl,
       });
       if (hostContext.quoteRegistry instanceof QuoteRegistry) {
         for (const offer of response?.data?.offers ?? []) {
           if (offer?.id && offer?.total_amount && offer?.total_currency) {
+            const slices = Array.isArray(offer.slices) && offer.slices.length > 0
+              ? offer.slices.map((s) => ({
+                  origin: s?.origin?.iata_code ?? s?.origin ?? args.origin,
+                  destination: s?.destination?.iata_code ?? s?.destination ?? args.destination,
+                  departureDate:
+                    s?.segments?.[0]?.departing_at?.slice(0, 10) ??
+                    s?.departure_date ??
+                    args.departureDate,
+                  ...(s?.segments?.[0]?.departing_at ? { departingAt: s.segments[0].departing_at } : {}),
+                  ...(s?.segments?.[s.segments.length - 1]?.arriving_at
+                    ? { arrivingAt: s.segments[s.segments.length - 1].arriving_at }
+                    : {}),
+                }))
+              : [
+                  {
+                    origin: args.origin,
+                    destination: args.destination,
+                    departureDate: args.departureDate,
+                  },
+                ];
+            const passengerCount =
+              Array.isArray(offer.passengers) && offer.passengers.length > 0
+                ? offer.passengers.length
+                : requestedPassengerCount;
             registerSupplierQuote(hostContext.quoteRegistry, {
               quoteId: offer.id,
               provider: "duffel",
               amount: offer.total_amount,
               currency: offer.total_currency,
               expiresAt: offer.expires_at,
+              itinerary: {
+                kind: "flight",
+                offerId: offer.id,
+                origin: slices[0]?.origin ?? args.origin,
+                destination: slices[0]?.destination ?? args.destination,
+                departureDate: slices[0]?.departureDate ?? args.departureDate,
+                passengers: passengerCount,
+                cabinClass: offer.cabin_class ?? cabinClass,
+                slices,
+              },
             });
           }
         }
@@ -80,31 +145,59 @@ export const TRAVEL_AGENT_TOOLS = [
         propertyId: { type: "string", description: "10001..10020 (or 99001 for price-changed)" },
         checkin: { type: "string", description: "YYYY-MM-DD" },
         checkout: { type: "string", description: "YYYY-MM-DD" },
+        occupancy: { type: "string", description: "Expedia occupancy string (default '2')" },
+        currency: { type: "string", description: "3-letter ISO 4217 currency code (default 'EUR')" },
       },
       required: ["checkin", "checkout"],
       additionalProperties: false,
     },
     execute: async (args, hostContext = {}) => {
       const sessionId = hostContext.sessionId || createSessionId();
+      const occupancy = String(args.occupancy ?? "2");
+      const currency = args.currency || "EUR";
       const response = await searchMockHotels({
         propertyId: args.propertyId,
         checkin: args.checkin,
         checkout: args.checkout,
+        occupancy,
+        currency,
         sessionId,
         fetchImpl: hostContext.fetchImpl,
       });
       if (hostContext.quoteRegistry instanceof QuoteRegistry && Array.isArray(response)) {
         for (const prop of response) {
-          const rate = prop?.rooms?.[0]?.rates?.[0];
-          const reqCur =
-            rate?.occupancy_pricing?.["2"]?.totals?.inclusive?.request_currency ??
-            rate?.occupancy_pricing?.["1"]?.totals?.inclusive?.request_currency;
-          if (prop?.property_id && reqCur?.value && reqCur?.currency) {
+          const room = prop?.rooms?.[0];
+          const rate = room?.rates?.[0];
+          const pricingMap = rate?.occupancy_pricing;
+          const occPricing =
+            pricingMap && typeof pricingMap === "object"
+              ? pricingMap[occupancy] ?? Object.values(pricingMap)[0]
+              : null;
+          const totalCur =
+            occPricing?.totals?.inclusive?.request_currency ??
+            occPricing?.totals?.inclusive?.billable_currency;
+          if (prop?.property_id && totalCur?.value !== undefined && totalCur?.currency) {
+            const quoteId = buildHotelQuoteId({
+              propertyId: prop.property_id,
+              checkin: args.checkin,
+              checkout: args.checkout,
+              occupancy,
+            });
             registerSupplierQuote(hostContext.quoteRegistry, {
-              quoteId: `expedia:${prop.property_id}`,
+              quoteId,
               provider: "expedia-rapid",
-              amount: reqCur.value,
-              currency: reqCur.currency,
+              amount: totalCur.value,
+              currency: totalCur.currency,
+              itinerary: {
+                kind: "hotel",
+                propertyId: String(prop.property_id),
+                checkin: args.checkin,
+                checkout: args.checkout,
+                occupancy,
+                guests: parseOccupancyGuestCount(occupancy),
+                ...(room?.id ? { roomId: String(room.id) } : {}),
+                ...(rate?.id ? { rateId: String(rate.id) } : {}),
+              },
             });
           }
         }
@@ -115,7 +208,7 @@ export const TRAVEL_AGENT_TOOLS = [
   {
     name: "confirm_booking",
     description:
-      "Confirm a previously quoted synthetic booking by `quoteId`. Pricing, price-drift detection, and single-use human confirmation are verified strictly by the host's QuoteRegistry — the model cannot override amounts or bypass price-change reconfirmation.",
+      "Confirm a previously quoted synthetic booking by `quoteId`. Pricing, itinerary snapshot binding, price-drift detection, and single-use human confirmation are verified strictly by the host's QuoteRegistry — the model cannot override amounts, dates, or bypass reconfirmation.",
     parameters: {
       type: "object",
       properties: {
@@ -135,7 +228,7 @@ export const TRAVEL_AGENT_TOOLS = [
      * `hostContext` MUST come from the host application UI/CLI after displaying the host-stored
      * quote and obtaining explicit user confirmation — NEVER from model-generated `args`.
      * Any extra model-supplied properties (e.g., `priceChanged: false`, `quotedAmount`, `provider`,
-     * `confirmedByHuman`) are completely ignored.
+     * `confirmedByHuman`, `itinerary`) are completely ignored.
      */
     execute: async (args, hostContext = {}) =>
       assertBookingConfirmation({
@@ -144,6 +237,12 @@ export const TRAVEL_AGENT_TOOLS = [
         quoteRegistry: hostContext.quoteRegistry,
         approvalNonce: hostContext.approvalNonce,
         approval: hostContext.approval,
+        expectedProvider: hostContext.expectedProvider,
+        expectedAmount: hostContext.expectedAmount,
+        expectedCurrency: hostContext.expectedCurrency,
+        expectedTotals: hostContext.expectedTotals,
+        expectedItinerary: hostContext.expectedItinerary,
+        expectedSnapshotDigest: hostContext.expectedSnapshotDigest,
       }),
   },
 ];

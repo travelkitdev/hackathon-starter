@@ -186,6 +186,8 @@ export async function searchMockFlights({
   origin = "LHR",
   destination = "IST",
   departureDate = futureDateIso(30),
+  passengers = [{ type: "adult" }],
+  cabinClass = "economy",
   sessionId = createSessionId(),
   scenario,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -207,8 +209,8 @@ export async function searchMockFlights({
     body: JSON.stringify({
       data: {
         slices: [{ origin, destination, departure_date: departureDate }],
-        passengers: [{ type: "adult" }],
-        cabin_class: "economy",
+        passengers,
+        cabin_class: cabinClass,
       },
     }),
   });
@@ -231,6 +233,8 @@ export async function searchMockHotels({
   propertyId = "10001",
   checkin = futureDateIso(30),
   checkout = futureDateIso(32),
+  occupancy = "2",
+  currency = "EUR",
   sessionId = createSessionId(),
   scenario,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -241,10 +245,10 @@ export async function searchMockHotels({
   const url = new URL(`${mockBaseUrl.replace(/\/$/, "")}/expedia-rapid/v3/properties/availability`);
   url.searchParams.set("checkin", checkin);
   url.searchParams.set("checkout", checkout);
-  url.searchParams.set("currency", "EUR");
+  url.searchParams.set("currency", currency);
   url.searchParams.set("country_code", "TR");
   url.searchParams.set("language", "en-US");
-  url.searchParams.set("occupancy", "2");
+  url.searchParams.set("occupancy", String(occupancy));
   url.searchParams.set("property_id", propertyId);
   url.searchParams.set("sales_channel", "website");
   url.searchParams.set("sales_environment", "hotel_only");

@@ -30,7 +30,7 @@ npm start
 
 ```bash
 npm test
-# Runs 8 unit tests verifying EAN SHA-512 signing, SSE MCP parsing, timeouts/UUID sessions, quote-bound HITL safety gate, and the full flow offline.
+# Runs 13 unit tests verifying EAN SHA-512 signing, SSE MCP parsing, timeouts/UUID sessions, itinerary- & currency-bound HITL safety gate, and the full flow offline.
 ```
 
 ## Connect Directly to Claude Code, Cursor, Codex, or OpenAI
