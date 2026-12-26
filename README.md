@@ -45,11 +45,11 @@ npm test
 - **OpenAI / Anthropic / Vercel AI SDK:** Reuse the ready-made tool definitions in [`examples/openai-tools.mjs`](./examples/openai-tools.mjs).
 - **Prefer 100% local offline mocks?** Run `npx @travelkit/mock-cli --port 4010` and set `TRAVELKIT_MOCK_URL=http://127.0.0.1:4010`.
 
-## All 9 Keyless Travel Sandboxes Available
+## All 13 Keyless Travel Sandboxes Available
 
-Swap or extend `src/client.mjs` with any of TravelKit's 9 contract-shaped sandboxes (all synthetic data only — never send real partner credentials):
+Swap or extend `src/client.mjs` with any of TravelKit's 13 contract-shaped sandboxes (all synthetic data only — never send real partner credentials):
 
-- [Expedia Rapid v3](https://travelkit.dev/mock/expedia-rapid) · [Duffel Air v2](https://travelkit.dev/mock/duffel) · [Hotelbeds 1.0](https://travelkit.dev/mock/hotelbeds) · [Booking.com v3.3](https://travelkit.dev/mock/booking-com) · [GetYourGuide v1](https://travelkit.dev/mock/getyourguide) · [Apaleo PMS v1](https://travelkit.dev/mock/apaleo) · [Airwallex VCC v1](https://travelkit.dev/mock/airwallex) · [Rail Europe ERA v1](https://travelkit.dev/mock/rail-europe) · [Avis Budget Cars v2](https://travelkit.dev/mock/avis-budget)
+- [Expedia Rapid v3](https://travelkit.dev/mock/expedia-rapid) · [Duffel Air v2](https://travelkit.dev/mock/duffel) · [Hotelbeds 1.0](https://travelkit.dev/mock/hotelbeds) · [Booking.com v3.3](https://travelkit.dev/mock/booking-com) · [GetYourGuide v1](https://travelkit.dev/mock/getyourguide) · [Apaleo PMS v1](https://travelkit.dev/mock/apaleo) · [Airwallex VCC v1](https://travelkit.dev/mock/airwallex) · [Rail Europe ERA v1](https://travelkit.dev/mock/rail-europe) · [Avis Budget Cars v2](https://travelkit.dev/mock/avis-budget) · [Amadeus Self-Service v2](https://travelkit.dev/mock/amadeus-self-service) · [OCTO v1](https://travelkit.dev/mock/octo) · [RateHawk ETG v3](https://travelkit.dev/mock/ratehawk) · [Airalo eSIM v2](https://travelkit.dev/mock/airalo)
 
 Also grab the [Postman v2.1 Collection](https://travelkit.dev/postman/travelkit-catalog-and-mocks.postman_collection.json) or debug auth/webhook headers in [travelkit.dev/tools/webhook-signature](https://travelkit.dev/tools/webhook-signature).
 

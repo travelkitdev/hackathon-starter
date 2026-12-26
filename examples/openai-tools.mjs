@@ -49,23 +49,32 @@ export const TRAVEL_AGENT_TOOLS = [
   },
   {
     name: "book_trip_guarded",
-    description: "Guarded synthetic booking action that enforces explicit human confirmation.",
+    description:
+      "Guarded synthetic booking action. Human confirmation is enforced strictly by host application context — the LLM cannot self-approve.",
     parameters: {
       type: "object",
       properties: {
         provider: { type: "string" },
         quotedAmount: { type: "number" },
         currency: { type: "string" },
-        confirmedByHuman: { type: "boolean" },
         priceChanged: { type: "boolean" },
-        reconfirmedAfterPriceChange: { type: "boolean" },
       },
-      required: ["provider", "quotedAmount", "currency", "confirmedByHuman"],
+      required: ["provider", "quotedAmount", "currency"],
+      additionalProperties: false,
     },
-    execute: async (args) =>
+    /**
+     * `hostContext` MUST come from the host application UI/CLI after an explicit user prompt —
+     * NEVER from model-generated `args`. Any `confirmedByHuman` supplied inside `args` is ignored.
+     */
+    execute: async (args, hostContext = {}) =>
       assertBookingConfirmation({
         action: "book_trip",
-        ...args,
+        provider: args.provider,
+        quotedAmount: args.quotedAmount,
+        currency: args.currency,
+        priceChanged: Boolean(args.priceChanged),
+        confirmedByHuman: hostContext.confirmedByHuman === true,
+        reconfirmedAfterPriceChange: hostContext.reconfirmedAfterPriceChange === true,
       }),
   },
 ];
