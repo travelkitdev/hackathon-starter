@@ -701,6 +701,7 @@ export async function runTravelAgentDemo(opts = {}) {
     confirmedByHuman && !hasExternalApproval
       ? recordHumanApproval(quoteRegistry, {
           quoteId: tripQuoteId,
+          expectedSnapshotDigest: tripQuote.snapshotDigest,
           expectedItinerary: tripQuote.itinerary,
         })
       : null;
@@ -811,6 +812,7 @@ export async function runTravelAgentDemo(opts = {}) {
   if (tripQuote.priceChanged && confirmedByHuman && reconfirmedAfterPriceChange && !hasExternalApproval) {
     approval = recordHumanApproval(quoteRegistry, {
       quoteId: tripQuoteId,
+      expectedSnapshotDigest: tripQuote.snapshotDigest,
       expectedItinerary: tripQuote.itinerary,
     });
   }

@@ -30,9 +30,9 @@ npm start
 
 ```bash
 npm test
-# Runs 17 unit & regression tests verifying EAN SHA-512 signing, SSE MCP parsing, timeouts/UUID sessions,
-# .env loading, sold_out/expired/empty-offer fail-closed guards, itinerary- & currency-bound HITL safety gate,
-# and the full flow offline.
+# Runs 18 unit & regression tests verifying EAN SHA-512 signing, SSE MCP parsing, timeouts/UUID sessions,
+# .env loading, sold_out/expired/empty-offer fail-closed guards, mandatory snapshot-digest & currency-bound
+# HITL safety gate (including €200 -> €900 pre-approval price jump rejection), and the full flow offline.
 
 npm run start:offline
 # Runs the demo end-to-end with explicit built-in offline synthetic fixtures (or set OFFLINE=1).

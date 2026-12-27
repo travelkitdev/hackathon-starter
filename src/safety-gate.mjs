@@ -1070,6 +1070,10 @@ export class QuoteRegistry {
   /**
    * Records an explicit, single-use human approval bound strictly to the current immutable
    * quote snapshot `{ quoteId, provider, totals, itinerary, components, snapshotDigest }`.
+   *
+   * `expectedSnapshotDigest` is mandatory: callers must pass the exact `snapshotDigest` from the
+   * quote snapshot the human reviewed so a pre-approval price or itinerary change cannot silently
+   * bind approval to an updated supplier quote.
    */
   recordHumanApproval({ quoteId, ttlMs, nonce, expectedItinerary, expectedSnapshotDigest } = {}) {
     const normalizedQuoteId = typeof quoteId === "string" ? quoteId.trim() : "";
@@ -1088,10 +1092,25 @@ export class QuoteRegistry {
     const nowMs = this.#now();
     this.#assertQuoteActive(quote, nowMs, `Cannot approve quote '${quoteId}'`);
 
-    if (expectedSnapshotDigest !== undefined && expectedSnapshotDigest !== quote.snapshotDigest) {
+    if (typeof expectedSnapshotDigest !== "string" || !expectedSnapshotDigest.trim()) {
       throw new BookingSafetyError(
-        "APPROVAL_MISMATCH",
-        `Cannot approve quote '${quoteId}': expected snapshot digest does not match host-registered quote.`,
+        "SNAPSHOT_DIGEST_REQUIRED",
+        `Cannot approve quote '${quote.quoteId}': expectedSnapshotDigest is required and must match the exact quote snapshot reviewed by the human.`,
+      );
+    }
+
+    if (expectedSnapshotDigest.trim() !== quote.snapshotDigest) {
+      if (quote.priceChanged) {
+        const prevDisplay = formatTotals(quote.previousTotals ?? []);
+        const prevNote = prevDisplay ? ` (previously ${prevDisplay})` : "";
+        throw new BookingSafetyError(
+          "PRICE_CHANGE_RECONFIRM_REQUIRED",
+          `Cannot approve quote '${quote.quoteId}': supplier price changed to ${quote.displayTotal}${prevNote} after the snapshot reviewed by the human. Present the updated quote and obtain fresh human confirmation.`,
+        );
+      }
+      throw new BookingSafetyError(
+        "SNAPSHOT_DIGEST_MISMATCH",
+        `Cannot approve quote '${quote.quoteId}': expectedSnapshotDigest does not match the current host-registered quote snapshot (${quote.displayTotal}). Present the latest quote and obtain fresh human confirmation.`,
       );
     }
 
@@ -1406,6 +1425,11 @@ export function invalidateSupplierQuote(registry, quoteId, opts) {
   return registry.invalidateQuote(quoteId, opts);
 }
 
+/**
+ * Records an explicit, single-use human approval in a host-owned `QuoteRegistry`.
+ * `approvalInput.expectedSnapshotDigest` is mandatory and must match the `snapshotDigest`
+ * of the exact quote snapshot presented to and reviewed by the human.
+ */
 export function recordHumanApproval(registry, approvalInput) {
   if (!(registry instanceof QuoteRegistry)) {
     throw new BookingSafetyError(

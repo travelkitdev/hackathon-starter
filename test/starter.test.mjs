@@ -56,7 +56,10 @@ test("QuoteRegistry safety gate blocks unconfirmed bookings and enforces single-
   );
 
   // Valid bound approval succeeds once
-  const approval = recordHumanApproval(registry, { quoteId: "off_123" });
+  const approval = recordHumanApproval(registry, {
+    quoteId: "off_123",
+    expectedSnapshotDigest: quote.snapshotDigest,
+  });
   const ok = assertBookingConfirmation({
     action: "confirm_booking",
     quoteId: "off_123",
@@ -83,7 +86,7 @@ test("QuoteRegistry safety gate blocks unconfirmed bookings and enforces single-
 
 test("model passing priceChanged: false cannot bypass reconfirmation after host re-quote price drift", async () => {
   const registry = new QuoteRegistry();
-  registerSupplierQuote(registry, {
+  const initialQuote = registerSupplierQuote(registry, {
     quoteId: "hotel:99001",
     provider: "expedia-rapid",
     amount: "240.00",
@@ -91,7 +94,10 @@ test("model passing priceChanged: false cannot bypass reconfirmation after host 
   });
 
   // Human approves initial EUR 240.00 quote
-  const initialApproval = recordHumanApproval(registry, { quoteId: "hotel:99001" });
+  const initialApproval = recordHumanApproval(registry, {
+    quoteId: "hotel:99001",
+    expectedSnapshotDigest: initialQuote.snapshotDigest,
+  });
 
   // Host receives supplier +12% re-quote from API -> deterministically marks priceChanged: true
   const updated = registerSupplierQuote(registry, {
@@ -127,7 +133,10 @@ test("model passing priceChanged: false cannot bypass reconfirmation after host 
   );
 
   // Fresh human approval on the updated EUR 268.80 quote succeeds once
-  const reconfirmed = recordHumanApproval(registry, { quoteId: "hotel:99001" });
+  const reconfirmed = recordHumanApproval(registry, {
+    quoteId: "hotel:99001",
+    expectedSnapshotDigest: updated.snapshotDigest,
+  });
   const receipt = await confirmTool.execute(
     { quoteId: "hotel:99001", summary: "Reconfirmed hotel stay" },
     { quoteRegistry: registry, approvalNonce: reconfirmed.nonce },
@@ -139,13 +148,16 @@ test("model passing priceChanged: false cannot bypass reconfirmation after host 
 
 test("safety gate rejects tampered amount, currency, or provider and forged approvals", () => {
   const registry = new QuoteRegistry();
-  registerSupplierQuote(registry, {
+  const quote = registerSupplierQuote(registry, {
     quoteId: "off_tamper",
     provider: "duffel",
     amount: "310.00",
     currency: "EUR",
   });
-  const approval = recordHumanApproval(registry, { quoteId: "off_tamper" });
+  const approval = recordHumanApproval(registry, {
+    quoteId: "off_tamper",
+    expectedSnapshotDigest: quote.snapshotDigest,
+  });
 
   // Forged approval nonce not issued by registry
   assert.throws(
@@ -218,13 +230,16 @@ test("safety gate rejects expired approvals and expired quotes", () => {
     defaultApprovalTtlMs: 10_000,
   });
 
-  registerSupplierQuote(registry, {
+  const ttlQuote = registerSupplierQuote(registry, {
     quoteId: "off_ttl",
     provider: "duffel",
     amount: "199.00",
     currency: "EUR",
   });
-  const approval = recordHumanApproval(registry, { quoteId: "off_ttl" });
+  const approval = recordHumanApproval(registry, {
+    quoteId: "off_ttl",
+    expectedSnapshotDigest: ttlQuote.snapshotDigest,
+  });
 
   // Advance past approval TTL (10s) while quote is still valid (60s)
   clock += 15_000;
@@ -241,7 +256,11 @@ test("safety gate rejects expired approvals and expired quotes", () => {
   // Advance past quote TTL (60s)
   clock += 60_000;
   assert.throws(
-    () => recordHumanApproval(registry, { quoteId: "off_ttl" }),
+    () =>
+      recordHumanApproval(registry, {
+        quoteId: "off_ttl",
+        expectedSnapshotDigest: ttlQuote.snapshotDigest,
+      }),
     (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
   );
 });
@@ -539,6 +558,7 @@ test("regression: May 1-3 approval fails when applied to Aug 10-12 even with ide
   });
   const mayApproval = recordHumanApproval(registry, {
     quoteId: "hotel:10001",
+    expectedSnapshotDigest: mayQuote.snapshotDigest,
     expectedItinerary: {
       guests: 2,
       occupancy: "2",
@@ -611,6 +631,7 @@ test("regression: May 1-3 approval fails when applied to Aug 10-12 even with ide
   // Fresh explicit approval for Aug 10-12 succeeds once
   const augApproval = recordHumanApproval(registry, {
     quoteId: "hotel:10001",
+    expectedSnapshotDigest: augQuote.snapshotDigest,
     expectedItinerary: augItinerary,
   });
   const receipt = assertBookingConfirmation({
@@ -704,7 +725,10 @@ test("regression: TRAVEL_AGENT_TOOLS bind hotel/flight approvals strictly to dat
   assert.notEqual(mayQuote.snapshotDigest, threeGuestsQuote.snapshotDigest);
 
   // Human approves May 1-3 (2 guests)
-  const mayApproval = recordHumanApproval(registry, { quoteId: mayHotelQuoteId });
+  const mayApproval = recordHumanApproval(registry, {
+    quoteId: mayHotelQuoteId,
+    expectedSnapshotDigest: mayQuote.snapshotDigest,
+  });
 
   // Reusing May 1-3 approval for Aug 10-12 fails
   await assert.rejects(
@@ -767,7 +791,10 @@ test("regression: TRAVEL_AGENT_TOOLS bind hotel/flight approvals strictly to dat
     { origin: "LHR", destination: "IST", departureDate: "2027-05-01", passengers: 1 },
     { quoteRegistry: registry, fetchImpl: sameOfferIdFetch },
   );
-  const flightMayApproval = recordHumanApproval(registry, { quoteId: "off_reused_1" });
+  const flightMayApproval = recordHumanApproval(registry, {
+    quoteId: "off_reused_1",
+    expectedSnapshotDigest: registry.getQuote("off_reused_1").snapshotDigest,
+  });
 
   // Same offer ID re-quoted for Aug 10 at identical price 215.00 EUR -> prior approval invalidated!
   await searchFlightsTool.execute(
@@ -784,7 +811,10 @@ test("regression: TRAVEL_AGENT_TOOLS bind hotel/flight approvals strictly to dat
   );
 
   // Approve Aug 10, then change route (LHR -> AYT) at same price -> invalidated!
-  const flightAugApproval = recordHumanApproval(registry, { quoteId: "off_reused_1" });
+  const flightAugApproval = recordHumanApproval(registry, {
+    quoteId: "off_reused_1",
+    expectedSnapshotDigest: registry.getQuote("off_reused_1").snapshotDigest,
+  });
   await searchFlightsTool.execute(
     { origin: "LHR", destination: "AYT", departureDate: "2027-08-10", passengers: 1 },
     { quoteRegistry: registry, fetchImpl: sameOfferIdFetch },
@@ -799,7 +829,10 @@ test("regression: TRAVEL_AGENT_TOOLS bind hotel/flight approvals strictly to dat
   );
 
   // Approve LHR -> AYT (1 pax), then change passenger count (2 pax) at same price -> invalidated!
-  const flightOnePaxApproval = recordHumanApproval(registry, { quoteId: "off_reused_1" });
+  const flightOnePaxApproval = recordHumanApproval(registry, {
+    quoteId: "off_reused_1",
+    expectedSnapshotDigest: registry.getQuote("off_reused_1").snapshotDigest,
+  });
   await searchFlightsTool.execute(
     { origin: "LHR", destination: "AYT", departureDate: "2027-08-10", passengers: 2 },
     { quoteRegistry: registry, fetchImpl: sameOfferIdFetch },
@@ -886,7 +919,10 @@ test("regression: runTravelAgentDemo rejects reusing a May 1-3 approval for Aug 
   assert.equal(mayQuoted.quote.itinerary.departureDate, "2027-05-01");
   assert.equal(mayQuoted.quote.itinerary.checkoutDate, "2027-05-03");
 
-  const mayApproval = recordHumanApproval(sharedRegistry, { quoteId: mayQuoted.quote.quoteId });
+  const mayApproval = recordHumanApproval(sharedRegistry, {
+    quoteId: mayQuoted.quote.quoteId,
+    expectedSnapshotDigest: mayQuoted.quote.snapshotDigest,
+  });
 
   // Attempt to apply May 1-3 approval to Aug 10-12 trip with the exact same price (EUR 515.00)
   const augReused = await runTravelAgentDemo({
@@ -995,7 +1031,10 @@ test("regression: QuoteRegistry never silently drops mixed-currency or same-curr
   ]);
   assert.equal(trip.displayTotal, "215.00 EUR + 300.00 USD");
 
-  const approval = recordHumanApproval(registry, { quoteId: "trip:mixed-1" });
+  const approval = recordHumanApproval(registry, {
+    quoteId: "trip:mixed-1",
+    expectedSnapshotDigest: trip.snapshotDigest,
+  });
   assert.deepEqual(approval.totals, trip.totals);
   assert.equal(approval.displayTotal, "215.00 EUR + 300.00 USD");
 
@@ -1078,7 +1117,10 @@ test("regression: QuoteRegistry never silently drops mixed-currency or same-curr
   );
 
   // Fresh approval covering both EUR and USD confirms cleanly once
-  const reconfirmed = recordHumanApproval(registry, { quoteId: "trip:mixed-1" });
+  const reconfirmed = recordHumanApproval(registry, {
+    quoteId: "trip:mixed-1",
+    expectedSnapshotDigest: repriced.snapshotDigest,
+  });
   const receipt = assertBookingConfirmation({
     quoteId: "trip:mixed-1",
     quoteRegistry: registry,
@@ -1796,13 +1838,20 @@ test("regression: expired supplier offers (2020-01-01T00:00:00Z) are rejected ev
   assert.equal(flightQ.expiresAt, supplierDeadline);
   assert.equal(tripQ.expiresAt, supplierDeadline);
 
-  const approval = recordHumanApproval(clampedRegistry, { quoteId: "trip:clamped" });
+  const approval = recordHumanApproval(clampedRegistry, {
+    quoteId: "trip:clamped",
+    expectedSnapshotDigest: tripQ.snapshotDigest,
+  });
   assert.equal(approval.expiresAt, supplierDeadline);
 
   // Advance clock past supplier 30s expiry (still well within default 5m approval / 15m quote TTL)
   clock += 31_000;
   assert.throws(
-    () => recordHumanApproval(clampedRegistry, { quoteId: "trip:clamped" }),
+    () =>
+      recordHumanApproval(clampedRegistry, {
+        quoteId: "trip:clamped",
+        expectedSnapshotDigest: tripQ.snapshotDigest,
+      }),
     (err) => err instanceof BookingSafetyError && err.code === "QUOTE_EXPIRED",
   );
   assert.throws(
@@ -1963,4 +2012,97 @@ test("regression: loadEnvFile loads .env values cleanly and preserves existing p
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("regression: recordHumanApproval requires expectedSnapshotDigest and rejects €200 -> €900 pre-approval price jump", () => {
+  const registry = new QuoteRegistry();
+  const reviewedQuote = registerSupplierQuote(registry, {
+    quoteId: "hotel:price-jump",
+    provider: "expedia-rapid",
+    amount: "200.00",
+    currency: "EUR",
+    itinerary: {
+      kind: "hotel",
+      propertyId: "10001",
+      checkin: "2027-06-10",
+      checkout: "2027-06-12",
+      occupancy: "2",
+    },
+  });
+
+  // Omitted, empty, or non-string expectedSnapshotDigest is always rejected (fail closed)
+  for (const badDigest of [undefined, null, "", "   ", 12345, {}]) {
+    assert.throws(
+      () =>
+        recordHumanApproval(registry, {
+          quoteId: "hotel:price-jump",
+          expectedSnapshotDigest: badDigest,
+        }),
+      (err) => err instanceof BookingSafetyError && err.code === "SNAPSHOT_DIGEST_REQUIRED",
+    );
+  }
+
+  // Non-price digest mismatch throws SNAPSHOT_DIGEST_MISMATCH
+  assert.throws(
+    () =>
+      recordHumanApproval(registry, {
+        quoteId: "hotel:price-jump",
+        expectedSnapshotDigest: "0".repeat(64),
+      }),
+    (err) => err instanceof BookingSafetyError && err.code === "SNAPSHOT_DIGEST_MISMATCH",
+  );
+
+  // Pre-approval supplier price jump: human saw 200.00 EUR, supplier jumps to 900.00 EUR
+  // BEFORE recordHumanApproval runs.
+  const jumpedQuote = registerSupplierQuote(registry, {
+    quoteId: "hotel:price-jump",
+    provider: "expedia-rapid",
+    amount: "900.00",
+    currency: "EUR",
+    itinerary: {
+      kind: "hotel",
+      propertyId: "10001",
+      checkin: "2027-06-10",
+      checkout: "2027-06-12",
+      occupancy: "2",
+    },
+  });
+  assert.equal(jumpedQuote.priceChanged, true);
+  assert.notEqual(jumpedQuote.snapshotDigest, reviewedQuote.snapshotDigest);
+
+  // Attempting to record approval using the €200 snapshot digest the human saw is REJECTED
+  // instead of silently binding to €900.
+  assert.throws(
+    () =>
+      recordHumanApproval(registry, {
+        quoteId: "hotel:price-jump",
+        expectedSnapshotDigest: reviewedQuote.snapshotDigest,
+      }),
+    (err) =>
+      err instanceof BookingSafetyError &&
+      err.code === "PRICE_CHANGE_RECONFIRM_REQUIRED" &&
+      err.message.includes("900.00 EUR") &&
+      err.message.includes("200.00 EUR"),
+  );
+
+  // Omitting expectedSnapshotDigest after the jump is also rejected (never silently binds €900)
+  assert.throws(
+    () => recordHumanApproval(registry, { quoteId: "hotel:price-jump" }),
+    (err) => err instanceof BookingSafetyError && err.code === "SNAPSHOT_DIGEST_REQUIRED",
+  );
+
+  // Explicit human review and approval of the updated €900 snapshot succeeds once
+  const reconfirmed = recordHumanApproval(registry, {
+    quoteId: "hotel:price-jump",
+    expectedSnapshotDigest: jumpedQuote.snapshotDigest,
+  });
+  const receipt = assertBookingConfirmation({
+    action: "confirm_booking",
+    quoteId: "hotel:price-jump",
+    quoteRegistry: registry,
+    approvalNonce: reconfirmed.nonce,
+  });
+  assert.equal(receipt.approved, true);
+  assert.equal(receipt.quotedAmount, "900.00");
+  assert.equal(receipt.snapshotDigest, jumpedQuote.snapshotDigest);
 });
